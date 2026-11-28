@@ -123,7 +123,17 @@ function seededRandom(seed: number) {
   };
 }
 
-export function createDigitalMarketingRoom(mobile: boolean): DigitalMarketingRoomHandle {
+export interface DigitalMarketingRoomOptions {
+  includeGallery?: boolean;
+  includePendant?: boolean;
+}
+
+export function createDigitalMarketingRoom(
+  mobile: boolean,
+  options: DigitalMarketingRoomOptions = {},
+): DigitalMarketingRoomHandle {
+  const includeGallery = options.includeGallery ?? true;
+  const includePendant = options.includePendant ?? true;
   const root = new THREE.Group();
   root.name = 'DigitalMarketingEmptyStudio';
   const pendant = new THREE.Group();
@@ -340,21 +350,23 @@ export function createDigitalMarketingRoom(mobile: boolean): DigitalMarketingRoo
     screenRings.push(ring);
   }
 
-  addScreenRing({
-    angles: Array.from({ length: 16 }, (_, index) => 0.78 + index * (Math.PI * 2 - 1.56) / 15),
-    // Keep the moving gallery behind every room's hero object. The globe sits
-    // roughly 8.9m from the 360 hub, so a wider ring prevents panels from
-    // intersecting it while still letting them travel continuously.
-    radius: 11.65,
-    y: 3.12,
-    rowScale: mobile ? 0.72 : 1.12,
-  });
-  addScreenRing({
-    angles: Array.from({ length: 16 }, (_, index) => 0.78 + index * (Math.PI * 2 - 1.56) / 15),
-    radius: 11.05,
-    y: 1.68,
-    rowScale: mobile ? 0.59 : 0.9,
-  });
+  if (includeGallery) {
+    addScreenRing({
+      angles: Array.from({ length: 16 }, (_, index) => 0.78 + index * (Math.PI * 2 - 1.56) / 15),
+      // Keep the moving gallery behind every room's hero object. The globe sits
+      // roughly 8.9m from the 360 hub, so a wider ring prevents panels from
+      // intersecting it while still letting them travel continuously.
+      radius: 11.65,
+      y: 3.12,
+      rowScale: mobile ? 0.72 : 1.12,
+    });
+    addScreenRing({
+      angles: Array.from({ length: 16 }, (_, index) => 0.78 + index * (Math.PI * 2 - 1.56) / 15),
+      radius: 11.05,
+      y: 1.68,
+      rowScale: mobile ? 0.59 : 0.9,
+    });
+  }
   // Sparse atmospheric particles are deliberately smaller and dimmer than the
   // future globe particles. Their job is only to reveal depth in the room.
   const dustTexture = createRadialTexture('rgba(255,255,255,1)', 'rgba(210,214,218,.42)');
@@ -601,6 +613,14 @@ export function createDigitalMarketingRoom(mobile: boolean): DigitalMarketingRoo
   root.add(hemisphere, centreFill, centreFill.target, globeSpotlight.target);
   wallFills.forEach(light => root.add(light, light.target));
   reflectionExclusions.push(pendant);
+
+  if (!includePendant) {
+    root.traverse(object => {
+      if (object.name === 'GlobePendantLamp' || object.name.endsWith('-PendantLamp')) {
+        object.visible = false;
+      }
+    });
+  }
 
   let disposed = false;
   let motionEnabled = true;
