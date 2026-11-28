@@ -8,6 +8,7 @@ import {
 } from './digitalExperience/rooms/DigitalMarketingRoom';
 import { digitalSceneConfig, type StudioRoomId } from './digitalScene/config';
 import { loadGlobe, type GlobeHandle } from './digitalScene/globe';
+import { loadAboutChair, type AboutChairHandle } from './digitalScene/aboutChair';
 import { loadBrandFilmsSet, type BrandFilmsHandle } from './digitalScene/brandFilms';
 import {
   loadWeddingsEventsSet,
@@ -46,6 +47,8 @@ export async function mountDigitalScene(
   let camera: THREE.PerspectiveCamera | undefined;
   let room: DigitalMarketingRoomHandle | undefined;
   let globe: GlobeHandle | undefined;
+  let aboutChair: AboutChairHandle | undefined;
+  let aboutChairTask: Promise<AboutChairHandle | undefined> | undefined;
   let brandFilms: BrandFilmsHandle | undefined;
   let brandFilmsTask: Promise<BrandFilmsHandle | undefined> | undefined;
   let weddingsEvents: WeddingsEventsHandle | undefined;
@@ -129,6 +132,7 @@ export async function mountDigitalScene(
     }
     room.update(delta, elapsed);
     globe?.update(delta, room.globeSpotlight);
+    aboutChair?.update(delta);
     brandFilms?.update(delta);
     weddingsEvents?.update(delta);
     workCube?.update(delta);
@@ -189,6 +193,7 @@ export async function mountDigitalScene(
     reducedMotion = motionQuery.matches;
     room?.setMotionEnabled(!reducedMotion);
     globe?.setMotionEnabled(!reducedMotion);
+    aboutChair?.setMotionEnabled(!reducedMotion);
     brandFilms?.setMotionEnabled(!reducedMotion);
     weddingsEvents?.setMotionEnabled(!reducedMotion);
     workCube?.setMotionEnabled(!reducedMotion);
@@ -223,6 +228,7 @@ export async function mountDigitalScene(
     brandFilms?.dispose();
     globe?.dispose();
     room?.dispose();
+    aboutChair?.dispose();
     scene?.clear();
     renderer?.dispose();
     renderer?.forceContextLoss();
@@ -237,6 +243,7 @@ export async function mountDigitalScene(
     if (disposed) return;
     if (!brandFilms && nextRoom === 'brand-films') void ensureBrandFilms();
     if (!weddingsEvents && nextRoom === 'weddings-events') void ensureWeddingsEvents();
+    if (!aboutChair && nextRoom === 'about') void ensureAboutChair();
     const destination = digitalSceneConfig.rooms[nextRoom];
     let targetYaw = destination.yaw;
     while (targetYaw - cameraState.yaw > Math.PI) targetYaw -= Math.PI * 2;
@@ -299,6 +306,35 @@ export async function mountDigitalScene(
         return undefined;
       });
     return brandFilmsTask;
+  }
+
+  function ensureAboutChair() {
+    if (aboutChair) return Promise.resolve(aboutChair);
+    if (aboutChairTask) return aboutChairTask;
+    aboutChairTask = loadAboutChair(signal, mobile)
+      .then(handle => {
+        if (disposed || signal.aborted || !scene) {
+          handle.dispose();
+          return undefined;
+        }
+        aboutChair = handle;
+        aboutChair.root.visible = true;
+        aboutChair.setMotionEnabled(!reducedMotion);
+        scene.add(aboutChair.root);
+        if (room && !room.reflectionExclusions.includes(aboutChair.root)) {
+          room.reflectionExclusions.push(aboutChair.root);
+        }
+        pipeline?.addCleanForeground(aboutChair.root);
+        renderFrame(0);
+        return handle;
+      })
+      .catch(error => {
+        aboutChairTask = undefined;
+        if (error instanceof DOMException && error.name === 'AbortError') return undefined;
+        console.error('The About director chair could not load.', error);
+        return undefined;
+      });
+    return aboutChairTask;
   }
 
   function ensureWeddingsEvents() {
@@ -373,6 +409,7 @@ export async function mountDigitalScene(
     scene.add(workCube.root);
     room.reflectionExclusions.push(workCube.root);
     const globeTask = loadGlobe(signal, { includeSurface: true, includeRings: false });
+    const initialAboutChairTask = ensureAboutChair();
     const initialBrandFilmsTask = ensureBrandFilms();
     const initialWeddingsEventsTask = ensureWeddingsEvents();
     globe = await globeTask;
@@ -384,10 +421,12 @@ export async function mountDigitalScene(
       reflectionMaterial: room.floorMaterial,
       reflectionExclusions: room.reflectionExclusions,
     });
+    await initialAboutChairTask;
     await initialBrandFilmsTask;
     await initialWeddingsEventsTask;
     if (brandFilms) pipeline.addCleanForeground(brandFilms.root);
     if (weddingsEvents) pipeline.addCleanForeground(weddingsEvents.root);
+    if (aboutChair) pipeline.addCleanForeground(aboutChair.root);
 
     signal.addEventListener('abort', onAbort, { once: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -403,6 +442,7 @@ export async function mountDigitalScene(
     resizeObserver.observe(host);
     room.setMotionEnabled(!reducedMotion);
     globe.setMotionEnabled(!reducedMotion);
+    aboutChair?.setMotionEnabled(!reducedMotion);
     brandFilms?.setMotionEnabled(!reducedMotion);
     weddingsEvents?.setMotionEnabled(!reducedMotion);
     workCube.setMotionEnabled(!reducedMotion);
