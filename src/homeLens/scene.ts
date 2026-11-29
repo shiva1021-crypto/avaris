@@ -3,7 +3,10 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { homeLensConfig } from './config';
 
-const MODEL_URL = '/assets/models/MYBI_Interactive_Lens_Final.glb';
+const MODEL_URL = '/assets/models/MYBI_Interactive_Lens_Animated.glb';
+const ENABLE_LENS_INTERACTION = true;
+const HOVER_INTENT_MS = 180;
+const BUTTON_PRESS_DEPTH = 0.012;
 
 const previewSources = {
   'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
@@ -13,6 +16,20 @@ const previewSources = {
 } as const;
 
 type PreviewId = keyof typeof previewSources;
+
+const navNodeIds: Record<string, PreviewId> = {
+  Nav_Business: 'business-marketing',
+  Nav_Brand: 'shop-brand-films',
+  Nav_Wedding: 'weddings-events',
+  Nav_Work: 'our-work',
+};
+
+interface NavButtonState {
+  id: PreviewId;
+  mesh: THREE.Mesh;
+  baseZ: number;
+  press: number;
+}
 
 function createNavigationTexture(labelRadius: number, navigationRadius: number) {
   const canvas = document.createElement('canvas');
@@ -68,6 +85,26 @@ function createNavigationTexture(labelRadius: number, navigationRadius: number) 
 
 function abortError() {
   return new DOMException('Homepage lens mount aborted', 'AbortError');
+}
+
+function normalizeAnimationClip(source: THREE.AnimationClip) {
+  const clip = source.clone();
+  let firstKeyframe = Number.POSITIVE_INFINITY;
+
+  clip.tracks.forEach(track => {
+    if (track.times.length > 0) firstKeyframe = Math.min(firstKeyframe, track.times[0]);
+  });
+
+  if (Number.isFinite(firstKeyframe) && firstKeyframe !== 0) {
+    clip.tracks.forEach(track => {
+      for (let index = 0; index < track.times.length; index += 1) {
+        track.times[index] -= firstKeyframe;
+      }
+    });
+  }
+
+  clip.resetDuration();
+  return clip;
 }
 
 function disposeModel(root: THREE.Object3D) {
@@ -156,6 +193,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   const model = gltf.scene;
   model.name = 'MYBIInteractiveLensGLB';
   const irisBlades: THREE.Mesh[] = [];
+  const navButtons = new Map<PreviewId, NavButtonState>();
 
   // Centre the Blender export inside a neutral holder so future interaction
   // can move the lens without changing its original mesh transforms.
@@ -178,7 +216,11 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
       // procedural aperture geometry is involved in rendering the preview.
       object.visible = false;
     }
-    if (object.name.startsWith('Nav_')) object.visible = false;
+    const navId = navNodeIds[object.name];
+    if (navId) {
+      object.visible = true;
+      navButtons.set(navId, { id: navId, mesh: object, baseZ: object.position.z, press: 0 });
+    }
 
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
     meshMaterials.forEach(material => {
@@ -197,6 +239,41 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
         material.needsUpdate = true;
       }
     });
+  });
+
+  const normalizedClips = new Map(
+    gltf.animations.map(source => [source.name, normalizeAnimationClip(source)]),
+  );
+  const openClip = normalizedClips.get('Lens_Open');
+  const closeClip = normalizedClips.get('Lens_Close');
+  if (!openClip || !closeClip) {
+    disposeModel(model);
+    Object.values(previewTextures).forEach(texture => texture.dispose());
+    environmentTarget.dispose();
+    renderer.dispose();
+    canvas.remove();
+    throw new Error('The animated lens requires Lens_Open and Lens_Close clips.');
+  }
+
+  const mixer = new THREE.AnimationMixer(model);
+  const openAction = mixer.clipAction(openClip);
+  const closeAction = mixer.clipAction(closeClip);
+  openAction.setLoop(THREE.LoopOnce, 1);
+  openAction.clampWhenFinished = true;
+  closeAction.setLoop(THREE.LoopOnce, 1);
+  closeAction.clampWhenFinished = true;
+
+  // Apply the final authored frame of Lens_Close immediately. The closed pose
+  // uses the Aperture_Shut morph target rather than rotating blade objects.
+  closeAction.reset();
+  closeAction.play();
+  closeAction.time = closeClip.duration;
+  closeAction.paused = true;
+  mixer.update(0);
+  irisBlades.forEach(blade => {
+    if (!blade.morphTargetInfluences) return;
+    blade.morphTargetInfluences[0] = 0;
+    blade.morphTargetInfluences[1] = 1;
   });
 
   const lensHolder = new THREE.Group();
@@ -220,24 +297,30 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   const innerRetaining = model.getObjectByName('Inner_Retaining_Rings');
   const outerRim = model.getObjectByName('Outer_Rim_Trim');
   const measuredOuterSize = outerRing
-    ? new THREE.Box3().setFromObject(outerRing).getSize(new THREE.Vector3())
+    ? new THREE.Box3().setFromObject(outerRing).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(1.285312, 1.285312, 0);
   const measuredOpticalSize = opticalSeat
-    ? new THREE.Box3().setFromObject(opticalSeat).getSize(new THREE.Vector3())
+    ? new THREE.Box3().setFromObject(opticalSeat).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(0.707925, 0.707963, 0);
   const measuredInnerRetainingSize = innerRetaining
-    ? new THREE.Box3().setFromObject(innerRetaining).getSize(new THREE.Vector3())
+    ? new THREE.Box3().setFromObject(innerRetaining).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(0.850, 0.850, 0);
   const measuredOuterRimSize = outerRim
-    ? new THREE.Box3().setFromObject(outerRim).getSize(new THREE.Vector3())
+    ? new THREE.Box3().setFromObject(outerRim).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(1.250, 1.250, 0);
   const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.98;
   const navigationInnerRadius = Math.min(measuredInnerRetainingSize.x, measuredInnerRetainingSize.y) * 0.5;
   const navigationOuterRadius = Math.min(measuredOuterRimSize.x, measuredOuterRimSize.y) * 0.5;
   const navigationLabelRadius = (navigationInnerRadius + navigationOuterRadius) * 0.5;
   const normalizedModelBounds = new THREE.Box3().setFromObject(model);
-  const frontZ = normalizedModelBounds.max.z;
+  const frontZ = (normalizedModelBounds.max.z - lensHolder.position.z) / lensHolder.scale.z;
   const depthStep = measuredOuterSize.z > 0 ? measuredOuterSize.z * 0.12 : 0.003;
+  const bladeBackZ = irisBlades.reduce((backZ, blade) => {
+    const bounds = new THREE.Box3().setFromObject(blade);
+    const localBackZ = (bounds.min.z - lensHolder.position.z) / lensHolder.scale.z;
+    return Math.min(backZ, localBackZ);
+  }, Number.POSITIVE_INFINITY);
+  const previewZ = Number.isFinite(bladeBackZ) ? bladeBackZ - Math.max(depthStep * 0.5, 0.001) : frontZ;
 
   Object.values(previewTextures).forEach(texture => {
     texture.colorSpace = THREE.SRGBColorSpace;
@@ -254,7 +337,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     uniforms: {
       previewMap: { value: previewTextures['business-marketing'] },
       exposure: { value: 0.68 },
-      previewOpacity: { value: 1 },
+      previewOpacity: { value: 0 },
       previewTime: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -291,7 +374,11 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   });
   const previewDisc = new THREE.Mesh(previewGeometry, previewMaterial);
   previewDisc.name = 'BusinessMarketingPreview';
-  previewDisc.position.z = frontZ + depthStep;
+  // The image is physically behind every authored iris blade. Depth testing,
+  // rather than a masking trick, lets the real GLB aperture reveal it.
+  previewDisc.position.z = previewZ;
+  previewDisc.renderOrder = 1;
+  previewDisc.visible = true;
   opticalStack.add(previewDisc);
 
   const glassGeometry = new THREE.CircleGeometry(opticalRadius, 128);
@@ -313,6 +400,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   glass.name = 'OpticalGlass';
   glass.position.z = frontZ + depthStep * 2;
   glass.renderOrder = 3;
+  glass.visible = true;
   opticalStack.add(glass);
 
   const coatingGeometry = new THREE.CircleGeometry(opticalRadius * 0.99, 128);
@@ -346,6 +434,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   coating.name = 'OpticalCoating';
   coating.position.z = frontZ + depthStep * 3;
   coating.renderOrder = 4;
+  coating.visible = true;
   opticalStack.add(coating);
 
   const highlightGeometry = new THREE.TorusGeometry(opticalRadius * 0.92, 0.0045, 8, 96, 1.02);
@@ -361,6 +450,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   highlight.position.z = frontZ + depthStep * 4;
   highlight.rotation.z = 1.94;
   highlight.renderOrder = 5;
+  highlight.visible = true;
   opticalStack.add(highlight);
 
   let navigationTexture = createNavigationTexture(navigationLabelRadius, navigationOuterRadius);
@@ -376,6 +466,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   navigationOverlay.name = 'LensNavigationLabels';
   navigationOverlay.position.z = frontZ + depthStep * 5;
   navigationOverlay.renderOrder = 6;
+  navigationOverlay.visible = false;
   opticalStack.add(navigationOverlay);
 
   const segmentDefinitions: Array<{ id: PreviewId; centerAngle: number }> = [
@@ -440,9 +531,14 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   });
 
   lensHolder.add(opticalStack);
-  // Aperture blades remain hidden; the real destination preview and optical
-  // glass occupy the measured inner opening.
-  irisBlades.forEach(blade => { blade.visible = false; });
+  // Part 3 enables only the optical preview layers. Navigation typography and
+  // generated hit geometry remain disabled; interaction uses the real GLB
+  // Nav_* meshes introduced in Part 2.
+  opticalStack.visible = true;
+  navigationOverlay.visible = false;
+  navigationHitMeshes.forEach(mesh => { mesh.visible = false; });
+  selectionArcs.forEach(mesh => { mesh.visible = false; });
+  irisBlades.forEach(blade => { blade.visible = true; });
 
   const ambient = new THREE.AmbientLight(0x536878, 0.12);
   const key = new THREE.DirectionalLight(0xe5e4e2, 2.15);
@@ -458,27 +554,78 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2(2, 2);
   const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let hoveredPreview: PreviewId | null = null;
-  let activePreview: PreviewId = 'business-marketing';
+  const navRaycastTargets = Array.from(navButtons.values(), button => button.mesh);
+  let candidateButton: PreviewId | null = null;
+  let candidateSince = 0;
+  let activeButton: PreviewId | null = null;
+  let displayedPreview: PreviewId = 'business-marketing';
   let pendingPreview: PreviewId | null = null;
-  let swapAt = 0;
-  let previewOpacity = 1;
-  let previewOpacityTarget = 1;
+  let previewOpacity = 0;
+  let previewOpacityTarget = 0;
   let previousFrame = performance.now();
   let animationFrame = 0;
+  type LensMotion = 'closed' | 'opening' | 'open' | 'closing';
+  let lensMotion: LensMotion = 'closed';
+  let queuedOpen = false;
+  let queuedClose = false;
 
-  function schedulePreview(id: PreviewId | null) {
-    if (id === null) {
-      hoveredPreview = null;
-      canvas.style.cursor = '';
+  function playOpenAnimation() {
+    if (lensMotion === 'opening' || lensMotion === 'open') return;
+    if (lensMotion === 'closing') {
+      queuedOpen = true;
       return;
     }
-    if (id === hoveredPreview || id === activePreview) return;
-    hoveredPreview = id;
-    previewOpacityTarget = 0;
-    pendingPreview = id;
-    swapAt = performance.now() + (prefersReducedMotion ? 0 : 130);
-    canvas.style.cursor = 'pointer';
+    queuedOpen = false;
+    queuedClose = false;
+    closeAction.stop();
+    openAction.reset();
+    openAction.paused = false;
+    openAction.timeScale = prefersReducedMotion ? 4 : 1;
+    openAction.play();
+    lensMotion = 'opening';
+  }
+
+  function playCloseAnimation() {
+    if (lensMotion === 'closing' || lensMotion === 'closed') return;
+    if (lensMotion === 'opening') {
+      queuedClose = true;
+      return;
+    }
+    queuedClose = false;
+    queuedOpen = false;
+    openAction.stop();
+    closeAction.reset();
+    closeAction.paused = false;
+    closeAction.timeScale = prefersReducedMotion ? 4 : 1;
+    closeAction.play();
+    lensMotion = 'closing';
+  }
+
+  function onMixerFinished(event: { action: THREE.AnimationAction }) {
+    if (event.action === openAction) {
+      lensMotion = 'open';
+      if (queuedClose || activeButton === null) playCloseAnimation();
+      return;
+    }
+    if (event.action === closeAction) {
+      lensMotion = 'closed';
+      if (queuedOpen || activeButton !== null) playOpenAnimation();
+    }
+  }
+  mixer.addEventListener('finished', onMixerFinished);
+
+  function setCandidate(id: PreviewId | null, now = performance.now()) {
+    if (id === candidateButton) return;
+    candidateButton = id;
+    candidateSince = now;
+    canvas.style.cursor = id ? 'pointer' : '';
+    if (id === null) {
+      activeButton = null;
+      pendingPreview = null;
+      previewOpacityTarget = 0;
+      queuedOpen = false;
+      playCloseAnimation();
+    }
   }
 
   function findPreviewAtPointer(event: PointerEvent) {
@@ -486,12 +633,12 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointer, camera);
-    const hit = raycaster.intersectObjects(navigationHitMeshes, false)[0];
-    schedulePreview(hit ? hit.object.userData.previewId as PreviewId : null);
+    const hit = raycaster.intersectObjects(navRaycastTargets, false)[0];
+    setCandidate(hit ? navNodeIds[hit.object.name] : null);
   }
 
   function closePreview() {
-    schedulePreview(null);
+    setCandidate(null);
   }
 
   function render(now = performance.now()) {
@@ -499,21 +646,52 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     const delta = Math.min(0.05, Math.max(0.001, (now - previousFrame) / 1000));
     previousFrame = now;
 
-    if (pendingPreview !== null && now >= swapAt) {
-      previewMaterial.uniforms.previewMap.value = previewTextures[pendingPreview];
-      activePreview = pendingPreview;
-      const previousNavigationTexture = navigationTexture;
-      navigationTexture = createNavigationTexture(navigationLabelRadius, navigationOuterRadius);
-      navigationMaterial.map = navigationTexture;
-      navigationMaterial.needsUpdate = true;
-      previousNavigationTexture.dispose();
-      selectionArcs.forEach((selection, id) => {
-        const material = selection.material as THREE.MeshBasicMaterial;
-        material.opacity = id === activePreview ? 0.95 : 0;
-        material.needsUpdate = true;
+    if (candidateButton !== null && candidateButton !== activeButton &&
+        now - candidateSince >= HOVER_INTENT_MS) {
+      activeButton = candidateButton;
+      if (candidateButton !== displayedPreview) {
+        pendingPreview = candidateButton;
+        previewOpacityTarget = 0;
+      }
+      queuedClose = false;
+      playOpenAnimation();
+    }
+
+    const buttonEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 15);
+    navButtons.forEach(button => {
+      const targetPress = button.id === activeButton ? 1 : 0;
+      button.press += (targetPress - button.press) * buttonEase;
+      button.mesh.position.z = button.baseZ - BUTTON_PRESS_DEPTH * button.press;
+      const materials = Array.isArray(button.mesh.material)
+        ? button.mesh.material
+        : [button.mesh.material];
+      materials.forEach(material => {
+        if (!(material instanceof THREE.MeshStandardMaterial)) return;
+        material.emissive.set(0x7b1d36);
+        material.emissiveIntensity = button.press * 0.52;
       });
+    });
+
+    mixer.update(delta);
+
+    const openDuration = openAction.getClip().duration;
+    const openingProgress = openDuration > 0 ? openAction.time / openDuration : 0;
+    const apertureHasRevealedPreview = lensMotion === 'open' ||
+      (lensMotion === 'opening' && openingProgress >= 0.35);
+
+    // A destination change first fades the current image down, swaps the map
+    // near black, then fades the new destination back through the open iris.
+    if (pendingPreview !== null && previewOpacity <= 0.035) {
+      displayedPreview = pendingPreview;
+      previewMaterial.uniforms.previewMap.value = previewTextures[displayedPreview];
+      previewDisc.name = `${displayedPreview}-preview`;
       pendingPreview = null;
+    }
+
+    if (activeButton !== null && apertureHasRevealedPreview && pendingPreview === null) {
       previewOpacityTarget = 1;
+    } else if (lensMotion === 'closing' || lensMotion === 'closed' || activeButton === null) {
+      previewOpacityTarget = 0;
     }
 
     const previewEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 9);
@@ -544,10 +722,15 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     disposed = true;
     resizeObserver.disconnect();
     cancelAnimationFrame(animationFrame);
-    canvas.removeEventListener('pointermove', findPreviewAtPointer);
-    canvas.removeEventListener('pointerleave', closePreview);
+    if (ENABLE_LENS_INTERACTION) {
+      canvas.removeEventListener('pointermove', findPreviewAtPointer);
+      canvas.removeEventListener('pointerleave', closePreview);
+    }
     signal.removeEventListener('abort', dispose);
+    mixer.removeEventListener('finished', onMixerFinished);
     disposeModel(model);
+    mixer.stopAllAction();
+    mixer.uncacheRoot(model);
     Object.values(previewTextures).forEach(texture => texture.dispose());
     navigationTexture.dispose();
     previewGeometry.dispose();
@@ -569,8 +752,10 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
 
   const resizeObserver = new ResizeObserver(fit);
   signal.addEventListener('abort', dispose, { once: true });
-  canvas.addEventListener('pointermove', findPreviewAtPointer, { passive: true });
-  canvas.addEventListener('pointerleave', closePreview, { passive: true });
+  if (ENABLE_LENS_INTERACTION) {
+    canvas.addEventListener('pointermove', findPreviewAtPointer, { passive: true });
+    canvas.addEventListener('pointerleave', closePreview, { passive: true });
+  }
   resizeObserver.observe(host);
   fit();
   animationFrame = requestAnimationFrame(render);
