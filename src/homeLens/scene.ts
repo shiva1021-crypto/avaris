@@ -165,6 +165,8 @@ function disposeModel(root: THREE.Object3D) {
 export interface HomeLensMountOptions {
   deferReveal?: boolean;
   onNavigate?: (path: string) => void;
+  onActiveChange?: (id: PreviewId | null) => void;
+  onTransitionStart?: (path: string) => Promise<void> | void;
 }
 
 export async function mountHomeLensScene(
@@ -363,7 +365,7 @@ export async function mountHomeLensScene(
   lensHolder.rotation.set(0, 0, 0);
   scene.add(lensHolder);
 
-  model.updateMatrixWorld(true);
+  lensHolder.updateMatrixWorld(true);
   const outerRing = model.getObjectByName('Outer_Focus_Ring_Precision_Knurl');
   const opticalSeat = model.getObjectByName('Glass_Seat_Trim');
   const innerRetaining = model.getObjectByName('Inner_Retaining_Rings');
@@ -423,9 +425,11 @@ export async function mountHomeLensScene(
     depthWrite: false,
     uniforms: {
       previewMap: { value: previewTextures['business-marketing'] },
-      exposure: { value: 0.68 },
+      exposure: { value: 1.05 },
       previewOpacity: { value: 0 },
       previewTime: { value: 0 },
+      previewZoom: { value: 1 },
+      vignetteStrength: { value: 1 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -439,21 +443,25 @@ export async function mountHomeLensScene(
       uniform float exposure;
       uniform float previewOpacity;
       uniform float previewTime;
+      uniform float previewZoom;
+      uniform float vignetteStrength;
       varying vec2 vUv;
       void main() {
-        vec2 movingUv = (vUv - 0.5) * 0.94 + 0.5;
-        movingUv.x += sin(previewTime * 0.24) * 0.018;
-        movingUv.y += cos(previewTime * 0.17) * 0.008;
-        vec2 centered = movingUv - 0.5;
+        float liveZoom = 0.93 / max(previewZoom, 0.5);
+        vec2 movingUv = (vUv - 0.5) * liveZoom + 0.5;
+        movingUv.x += sin(previewTime * 0.32) * 0.022 / max(previewZoom, 1.0);
+        movingUv.y += cos(previewTime * 0.24) * 0.012 / max(previewZoom, 1.0);
+        movingUv = clamp(movingUv, 0.002, 0.998);
+        vec2 centered = vUv - 0.5;
         float distanceFromCenter = length(centered) * 2.0;
-        float vignette = smoothstep(1.05, 0.28, distanceFromCenter);
+        float vignette = mix(1.0, smoothstep(1.04, 0.26, distanceFromCenter), vignetteStrength);
         vec3 image = texture2D(previewMap, movingUv).rgb;
-        vec3 cool = vec3(0.76, 0.88, 1.0);
-        vec3 burgundy = vec3(0.48, 0.08, 0.18);
-        float sideMix = smoothstep(0.1, 0.94, movingUv.x);
+        vec3 cool = vec3(0.84, 0.92, 1.0);
+        vec3 burgundy = vec3(0.68, 0.24, 0.36);
+        float sideMix = smoothstep(0.12, 0.92, vUv.x);
         vec3 coating = mix(cool, burgundy, sideMix);
-        image = mix(image, image * coating, 0.20);
-        image *= exposure * (0.40 + vignette * 0.60);
+        image = mix(image, image * coating, 0.14);
+        image *= exposure * (0.64 + vignette * 0.36);
         gl_FragColor = vec4(image, previewOpacity);
       }
     `,
@@ -636,6 +644,9 @@ export async function mountHomeLensScene(
   let candidateButton: PreviewId | null = null;
   let candidateSince = 0;
   let activeButton: PreviewId | null = null;
+  let lastReportedActive: PreviewId | null = null;
+  let externalHoverId: PreviewId | null = null;
+  let pointerHoverId: PreviewId | null = null;
   let displayedPreview: PreviewId = 'business-marketing';
   let pendingPreview: PreviewId | null = null;
   let previewOpacity = 0;
@@ -692,22 +703,70 @@ export async function mountHomeLensScene(
   }
   mixer.addEventListener('finished', onMixerFinished);
 
-  function setCandidate(id: PreviewId | null, now = performance.now()) {
-    if (id === candidateButton) return;
-    candidateButton = id;
-    candidateSince = now;
-    canvas.style.cursor = id ? 'pointer' : '';
+  function setActiveButton(id: PreviewId | null) {
+    if (id === activeButton) return;
+    activeButton = id;
     if (id === null) {
-      activeButton = null;
       pendingPreview = null;
       previewOpacityTarget = 0;
       queuedOpen = false;
       playCloseAnimation();
+    } else {
+      if (id !== displayedPreview) {
+        pendingPreview = id;
+        previewOpacityTarget = 0;
+      }
+      queuedClose = false;
+      playOpenAnimation();
+    }
+    if (lastReportedActive !== activeButton) {
+      lastReportedActive = activeButton;
+      options.onActiveChange?.(activeButton);
     }
   }
 
+  function syncCandidate(now = performance.now(), immediate = false) {
+    const nextCandidate = externalHoverId ?? pointerHoverId;
+    if (nextCandidate !== candidateButton) {
+      candidateButton = nextCandidate;
+      candidateSince = now;
+      canvas.style.cursor = pointerHoverId ? 'pointer' : '';
+    }
+    if (nextCandidate === null) {
+      setActiveButton(null);
+      return;
+    }
+    if (immediate) {
+      setActiveButton(nextCandidate);
+    }
+  }
+
+  function setHoveredId(id: PreviewId | null) {
+    if (disposed) return;
+    externalHoverId = id;
+    syncCandidate(performance.now(), true);
+  }
+
   let downHit: { id: PreviewId | null; x: number; y: number } | null = null;
-  let lastNavigationAt = 0;
+  let isTransitioning = false;
+  let transitionTargetId: PreviewId | null = null;
+  let transitionDelayRemaining = 0;
+  let transitionProgress = 0;
+  let transitionPreloadReady = true;
+  let transitionCompleted = false;
+  const cameraRestPos = new THREE.Vector3(0, 1.22, 7.08);
+  const cameraRestLook = new THREE.Vector3(0, 1.62, 0);
+  const cameraZoomPos = new THREE.Vector3(
+    lensHolder.position.x,
+    lensHolder.position.y,
+    lensHolder.position.z + previewZ * baseLensScale + 1.15,
+  );
+  const cameraZoomLook = new THREE.Vector3(
+    lensHolder.position.x,
+    lensHolder.position.y,
+    lensHolder.position.z,
+  );
+  const currentLookAt = cameraRestLook.clone();
 
   function hitTestClient(clientX: number, clientY: number): PreviewId | null {
     const rect = canvas.getBoundingClientRect();
@@ -720,11 +779,10 @@ export async function mountHomeLensScene(
     return hit ? navNodeIds[hit.object.name] : null;
   }
 
-  function navigateToButton(id: PreviewId) {
-    const now = performance.now();
-    if (now - lastNavigationAt < 350) return;
-    lastNavigationAt = now;
-    const path = segmentPaths[id];
+  function finishTransition() {
+    if (transitionCompleted || !transitionTargetId || disposed) return;
+    transitionCompleted = true;
+    const path = segmentPaths[transitionTargetId];
     if (options.onNavigate) {
       options.onNavigate(path);
     } else {
@@ -732,29 +790,59 @@ export async function mountHomeLensScene(
     }
   }
 
+  function navigateToButton(id: PreviewId) {
+    if (isTransitioning || disposed) return;
+    isTransitioning = true;
+    transitionTargetId = id;
+    transitionCompleted = false;
+    transitionProgress = 0;
+    canvas.style.cursor = 'default';
+
+    // Ensure the selected button presses, its iris opens, and its preview is active.
+    externalHoverId = id;
+    candidateButton = id;
+    candidateSince = performance.now() - HOVER_INTENT_MS;
+    setActiveButton(id);
+
+    const openDuration = openAction.getClip().duration;
+    const openingProgress = openDuration > 0 ? openAction.time / openDuration : 0;
+    const alreadyOpen = lensMotion === 'open' || (lensMotion === 'opening' && openingProgress >= 0.42);
+    transitionDelayRemaining = prefersReducedMotion ? 0 : alreadyOpen ? 0.08 : 0.44;
+
+    const path = segmentPaths[id];
+    const preload = options.onTransitionStart?.(path);
+    if (preload && typeof (preload as Promise<void>).then === 'function') {
+      transitionPreloadReady = false;
+      Promise.resolve(preload)
+        .catch(() => {})
+        .finally(() => {
+          transitionPreloadReady = true;
+          if (transitionProgress >= 1) finishTransition();
+        });
+    } else {
+      transitionPreloadReady = true;
+    }
+  }
+
   function findPreviewAtPointer(event: PointerEvent) {
+    if (isTransitioning) return;
     if (event.pointerType === 'touch' && event.buttons === 0) return;
-    setCandidate(hitTestClient(event.clientX, event.clientY));
+    pointerHoverId = hitTestClient(event.clientX, event.clientY);
+    syncCandidate(performance.now(), false);
   }
 
   function onPointerDown(event: PointerEvent) {
+    if (isTransitioning) return;
     const hitId = hitTestClient(event.clientX, event.clientY);
     downHit = { id: hitId, x: event.clientX, y: event.clientY };
     if (event.pointerType !== 'mouse' && hitId) {
-      candidateButton = hitId;
-      candidateSince = performance.now() - HOVER_INTENT_MS;
-      activeButton = hitId;
-      if (hitId !== displayedPreview) {
-        pendingPreview = hitId;
-        previewOpacityTarget = 0;
-      }
-      queuedClose = false;
-      playOpenAnimation();
+      pointerHoverId = hitId;
+      syncCandidate(performance.now(), true);
     }
   }
 
   function onPointerUp(event: PointerEvent) {
-    if (event.pointerType === 'mouse' || !downHit) return;
+    if (isTransitioning || event.pointerType === 'mouse' || !downHit) return;
     const moved = Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y);
     if (moved >= 20) return;
     const hitId = hitTestClient(event.clientX, event.clientY) ?? downHit.id;
@@ -763,6 +851,7 @@ export async function mountHomeLensScene(
   }
 
   function onClick(event: MouseEvent) {
+    if (isTransitioning) return;
     const fallbackId = downHit && Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y) < 20
       ? downHit.id
       : null;
@@ -772,8 +861,10 @@ export async function mountHomeLensScene(
   }
 
   function closePreview() {
+    if (isTransitioning) return;
     downHit = null;
-    setCandidate(null);
+    pointerHoverId = null;
+    syncCandidate(performance.now(), false);
   }
 
   function render(now = performance.now()) {
@@ -783,13 +874,7 @@ export async function mountHomeLensScene(
 
     if (candidateButton !== null && candidateButton !== activeButton &&
         now - candidateSince >= HOVER_INTENT_MS) {
-      activeButton = candidateButton;
-      if (candidateButton !== displayedPreview) {
-        pendingPreview = candidateButton;
-        previewOpacityTarget = 0;
-      }
-      queuedClose = false;
-      playOpenAnimation();
+      setActiveButton(candidateButton);
     }
 
     const buttonEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 15);
@@ -846,6 +931,32 @@ export async function mountHomeLensScene(
       const easedReveal = 1 - Math.pow(1 - revealProgress, 3);
       lensHolder.scale.setScalar(baseLensScale * (0.955 + 0.045 * easedReveal));
       renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * easedReveal;
+    }
+
+    if (isTransitioning) {
+      if (transitionDelayRemaining > 0) {
+        transitionDelayRemaining = Math.max(0, transitionDelayRemaining - delta);
+      } else {
+        const zoomDuration = prefersReducedMotion ? 0.18 : 0.96;
+        transitionProgress = Math.min(1, transitionProgress + delta / zoomDuration);
+        // power3.inOut curve matching the smooth optical push-in
+        const t = transitionProgress;
+        const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+        camera.position.lerpVectors(cameraRestPos, cameraZoomPos, eased);
+        currentLookAt.lerpVectors(cameraRestLook, cameraZoomLook, eased);
+        camera.lookAt(currentLookAt);
+
+        previewMaterial.uniforms.previewZoom.value = 1 + 0.48 * eased;
+        previewMaterial.uniforms.vignetteStrength.value = 1 - eased;
+        previewMaterial.uniforms.exposure.value = 1.05 + 0.14 * eased;
+        glassMaterial.opacity = 0.19 * Math.max(0, 1 - eased * 1.45);
+        highlightMaterial.opacity = 0.30 * Math.max(0, 1 - eased * 1.65);
+
+        if (transitionProgress >= 1 && transitionPreloadReady) {
+          finishTransition();
+        }
+      }
     }
 
     renderer.render(scene, camera);
@@ -933,5 +1044,5 @@ export async function mountHomeLensScene(
   reportHomeLensStage('ready', 1);
   animationFrame = requestAnimationFrame(render);
 
-  return { dispose, render, reveal };
+  return { dispose, render, reveal, setHoveredId, selectSegment: navigateToButton };
 }

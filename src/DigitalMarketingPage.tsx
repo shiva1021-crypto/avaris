@@ -374,7 +374,7 @@ export default function DigitalMarketingPage({ initialRoom = 'marketing', naviga
         if (!arrival.current) return;
         fade = gsap.to(arrival.current, {
           opacity: 0,
-          duration: reduced ? 0 : 0.62,
+          duration: reduced ? 0 : 0.46,
           ease: 'power2.out',
           onComplete: () => setArriving(false),
         });

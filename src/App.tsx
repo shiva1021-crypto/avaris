@@ -8,6 +8,22 @@ import { pages } from './pages';
 import type { StudioRoomId } from './digitalScene/config';
 
 const DigitalMarketingPage = lazy(() => import('./DigitalMarketingPage'));
+let destinationStudioPreload: Promise<void> | null = null;
+
+function preloadDestinationStudio(): Promise<void> {
+  if (!destinationStudioPreload) {
+    destinationStudioPreload = Promise.all([
+      import('./DigitalMarketingPage'),
+      import('./digitalScene'),
+    ])
+      .then(() => {})
+      .catch(() => {
+        destinationStudioPreload = null;
+      });
+  }
+  return destinationStudioPreload;
+}
+
 const STUDIO_ROUTES: Record<string, StudioRoomId> = {
   '/services/': 'marketing',
   '/brand-films/': 'brand-films',
@@ -50,12 +66,22 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
   const playingIntro = intro;
   const ready = useRef(() => setLoaded(true)).current;
   const fail = useRef(() => setFailed(true)).current;
+  const startLensTransition = useCallback(() => {
+    try { sessionStorage.setItem('avaris-lens-transition', '1'); } catch { /* Storage may be unavailable. */ }
+    return preloadDestinationStudio();
+  }, []);
 
   useEffect(() => {
     if (!isServicesPage) {
       void preloadHomeLensAssets().catch(() => {});
     }
   }, [isServicesPage]);
+
+  useEffect(() => {
+    if (!isServicesPage && loaded) {
+      void preloadDestinationStudio();
+    }
+  }, [isServicesPage, loaded]);
 
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
@@ -98,7 +124,7 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
       {currentPage.details && <p>{currentPage.details}</p>}
       {currentPage.path !== '/contact/' && <a href="/contact/">Contact us ↗</a>}
     </section> : <>
-    <HomeLensDial onReady={ready} onError={fail} onNavigate={navigate} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
+    <HomeLensDial onReady={ready} onError={fail} onNavigate={navigate} onTransitionStart={startLensTransition} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
     {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
     {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
@@ -139,12 +165,7 @@ export default function App() {
   const initialStudioRoom = STUDIO_ROUTES[pathname];
   const isStudioRoomPage = Boolean(initialStudioRoom);
   if (isStudioRoomPage) {
-    let lensArriving = false;
-    try { lensArriving = sessionStorage.getItem('avaris-lens-transition') === '1'; } catch { /* Storage may be unavailable. */ }
-    return <Suspense fallback={lensArriving
-      ? <div className="lens-blackout lens-arrival" aria-hidden="true" />
-      : <div role="status" aria-live="polite" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', background: 'radial-gradient(ellipse 52% 32% at 50% 68%, rgba(159, 168, 177, .12), transparent 70%), linear-gradient(180deg, #060709 0%, #0b0d10 58%, #171a1d 58.2%, #090a0b 100%)', color: '#e5e4e2', font: "500 13px 'DM Sans', sans-serif", letterSpacing: '.08em' }}>Preparing MYBI Digital…</div>
-    }><DigitalMarketingPage initialRoom={initialStudioRoom} navigate={navigate} /></Suspense>;
+    return <Suspense fallback={<div className="lens-blackout lens-arrival" aria-hidden="true" />}><DigitalMarketingPage initialRoom={initialStudioRoom} navigate={navigate} /></Suspense>;
   }
   return <StudioApp pathname={pathname} navigate={navigate} />;
 }
