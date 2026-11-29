@@ -1,21 +1,19 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import {
+  decodeBlobToImage,
+  HOME_LENS_PREVIEW_SOURCES,
+  preloadHomeLensAssets,
+  reportHomeLensStage,
+  type PreviewId,
+} from './assets';
 import { homeLensConfig } from './config';
 
-const MODEL_URL = '/assets/models/MYBI_Interactive_Lens_Animated.glb';
 const ENABLE_LENS_INTERACTION = true;
 const HOVER_INTENT_MS = 180;
 const BUTTON_PRESS_DEPTH = 0.012;
-
-const previewSources = {
-  'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
-  'shop-brand-films': '/assets/digital-marketing/brand-films/screen-coastal-drive.webp',
-  'weddings-events': '/assets/digital-marketing/work/wedding-film.webp',
-  'our-work': '/assets/digital-marketing/work/product-film.webp',
-} as const;
-
-type PreviewId = keyof typeof previewSources;
+const BASE_EXPOSURE = 1.28;
 
 const navNodeIds: Record<string, PreviewId> = {
   Nav_Business: 'business-marketing',
@@ -129,10 +127,20 @@ function disposeModel(root: THREE.Object3D) {
   geometries.forEach(geometry => geometry.dispose());
 }
 
-export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal) {
+export interface HomeLensMountOptions {
+  deferReveal?: boolean;
+}
+
+export async function mountHomeLensScene(
+  host: HTMLElement,
+  signal: AbortSignal,
+  options: HomeLensMountOptions = {},
+) {
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches;
+  const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const shouldReveal = !(options.deferReveal && !prefersReducedMotion);
   let disposed = false;
 
   const canvas = document.createElement('canvas');
@@ -149,7 +157,7 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   renderer.setClearColor(0x000000, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.28;
+  renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x000000);
@@ -174,17 +182,34 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   camera.lookAt(0, 1.62, 0);
 
   const loader = new GLTFLoader();
-  const textureLoader = new THREE.TextureLoader();
-  const [gltf, ...loadedPreviewTextures] = await Promise.all([
-    loader.loadAsync(MODEL_URL),
-    ...Object.values(previewSources).map(source => textureLoader.loadAsync(source)),
+  const previewIds = Object.keys(HOME_LENS_PREVIEW_SOURCES) as PreviewId[];
+  const { modelBuffer, previewBlobs } = await preloadHomeLensAssets();
+  if (signal.aborted) {
+    environmentTarget.dispose();
+    renderer.dispose();
+    canvas.remove();
+    throw abortError();
+  }
+
+  reportHomeLensStage('parsing', 0.84);
+  const [gltf, ...decodedImages] = await Promise.all([
+    loader.parseAsync(modelBuffer, '/assets/models/'),
+    ...previewIds.map(id => decodeBlobToImage(previewBlobs[id])),
   ]);
   const previewTextures = Object.fromEntries(
-    (Object.keys(previewSources) as PreviewId[]).map((id, index) => [id, loadedPreviewTextures[index]]),
+    previewIds.map((id, index) => {
+      const texture = new THREE.Texture(decodedImages[index]);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.wrapS = THREE.ClampToEdgeWrapping;
+      texture.wrapT = THREE.ClampToEdgeWrapping;
+      texture.needsUpdate = true;
+      return [id, texture];
+    }),
   ) as Record<PreviewId, THREE.Texture>;
   if (signal.aborted) {
     disposeModel(gltf.scene);
     Object.values(previewTextures).forEach(texture => texture.dispose());
+    environmentTarget.dispose();
     renderer.dispose();
     canvas.remove();
     throw abortError();
@@ -284,9 +309,8 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     homeLensConfig.composition.y,
     homeLensConfig.composition.z,
   );
-  lensHolder.scale.setScalar(
-    mobile ? homeLensConfig.composition.mobileScale : homeLensConfig.composition.desktopScale,
-  );
+  const baseLensScale = mobile ? homeLensConfig.composition.mobileScale : homeLensConfig.composition.desktopScale;
+  lensHolder.scale.setScalar(baseLensScale);
   // Step 1 deliberately uses a perfectly straight front-facing orientation.
   lensHolder.rotation.set(0, 0, 0);
   scene.add(lensHolder);
@@ -553,8 +577,12 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2(2, 2);
-  const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const navRaycastTargets = Array.from(navButtons.values(), button => button.mesh);
+  let revealActive = shouldReveal;
+  let revealProgress = shouldReveal ? 1 : 0;
+  if (!shouldReveal) {
+    lensHolder.scale.setScalar(baseLensScale * 0.955);
+  }
   let candidateButton: PreviewId | null = null;
   let candidateSince = 0;
   let activeButton: PreviewId | null = null;
@@ -699,8 +727,25 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     previewMaterial.uniforms.previewOpacity.value = previewOpacity;
     previewMaterial.uniforms.previewTime.value = now / 1000;
 
+    if (revealActive && revealProgress < 1) {
+      revealProgress = Math.min(1, revealProgress + delta / 0.85);
+      const easedReveal = 1 - Math.pow(1 - revealProgress, 3);
+      lensHolder.scale.setScalar(baseLensScale * (0.955 + 0.045 * easedReveal));
+      renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * easedReveal;
+    }
+
     renderer.render(scene, camera);
     animationFrame = requestAnimationFrame(render);
+  }
+
+  function reveal() {
+    if (disposed || revealActive) return;
+    revealActive = true;
+    if (prefersReducedMotion) {
+      revealProgress = 1;
+      lensHolder.scale.setScalar(baseLensScale);
+      renderer.toneMappingExposure = BASE_EXPOSURE;
+    }
   }
 
   function fit() {
@@ -750,6 +795,14 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
     canvas.remove();
   }
 
+  reportHomeLensStage('compiling', 0.94);
+  Object.values(previewTextures).forEach(texture => renderer.initTexture(texture));
+  await renderer.compileAsync(scene, camera);
+  if (signal.aborted) {
+    dispose();
+    throw abortError();
+  }
+
   const resizeObserver = new ResizeObserver(fit);
   signal.addEventListener('abort', dispose, { once: true });
   if (ENABLE_LENS_INTERACTION) {
@@ -758,7 +811,8 @@ export async function mountHomeLensScene(host: HTMLElement, signal: AbortSignal)
   }
   resizeObserver.observe(host);
   fit();
+  reportHomeLensStage('ready', 1);
   animationFrame = requestAnimationFrame(render);
 
-  return { dispose, render };
+  return { dispose, render, reveal };
 }

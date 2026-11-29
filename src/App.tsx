@@ -3,6 +3,7 @@ import gsap from 'gsap';
 import StudioIntro, { shouldPlayIntro } from './StudioIntro';
 import HomeLensDial from './HomeLensDial';
 import StudioAtmosphere from './StudioAtmosphere';
+import { preloadHomeLensAssets } from './homeLens/assets';
 import { pages } from './pages';
 import type { StudioRoomId } from './digitalScene/config';
 
@@ -42,9 +43,20 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
   const [failed, setFailed] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
   const [intro, setIntro] = useState(() => !isServicesPage && shouldPlayIntro());
+  const [deferLensReveal] = useState(() => !isServicesPage && shouldPlayIntro());
+  const [introRevealing, setIntroRevealing] = useState(false);
   const finishIntro = useRef(() => setIntro(false)).current;
+  const startLensReveal = useRef(() => setIntroRevealing(true)).current;
   const playingIntro = intro;
   const ready = useRef(() => setLoaded(true)).current;
+  const fail = useRef(() => setFailed(true)).current;
+
+  useEffect(() => {
+    if (!isServicesPage) {
+      void preloadHomeLensAssets().catch(() => {});
+    }
+  }, [isServicesPage]);
+
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
     const updateLayout = () => setMobile(mobileLayout.matches);
@@ -58,11 +70,19 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
         gsap.to(arrival.current, { opacity: 0, duration: media.matches ? 0 : .62, ease: 'power2.out' });
       }
       if (media.matches || mobileLayout.matches) return;
-      gsap.from('.site-header', { opacity: 0, y: -12, duration: 1.1, ease: 'power2.out' });
       if (isServicesPage) gsap.from('.services-opening', { opacity: 0, y: 18, duration: 1.2, delay: .15, ease: 'power3.out' });
     }, shell);
     return () => { context.revert(); media.removeEventListener('change', change); mobileLayout.removeEventListener('change', updateLayout); };
   }, []);
+
+  useEffect(() => {
+    if (playingIntro || reducedMotion || mobile || !shell.current) return;
+    const context = gsap.context(() => {
+      gsap.from('.site-header', { opacity: 0, y: -12, duration: 0.9, ease: 'power2.out' });
+    }, shell);
+    return () => context.revert();
+  }, [mobile, playingIntro, reducedMotion]);
+
   return <><main inert={playingIntro} ref={shell} id={isServicesPage ? 'services' : 'home'} className={isServicesPage ? 'services-page' : `homepage ${loaded ? 'is-ready' : ''} ${mobile ? 'is-static-mobile' : ''}`}>
     {isServicesPage && <div className="services-ambience" aria-hidden="true"><div className="studio-background" /><StudioAtmosphere reducedMotion={reducedMotion || mobile} fullBackdrop /></div>}
     <header className="site-header">
@@ -78,7 +98,7 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
       {currentPage.details && <p>{currentPage.details}</p>}
       {currentPage.path !== '/contact/' && <a href="/contact/">Contact us ↗</a>}
     </section> : <>
-    <HomeLensDial onReady={ready} onError={() => setFailed(true)} />
+    <HomeLensDial onReady={ready} onError={fail} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
     {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
     {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
@@ -89,7 +109,7 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
         {pages.map(page => <a key={page.path} href={page.path} onClick={event => handleInternalLink(event, page.path, navigate)} aria-current={currentPage === page ? 'page' : undefined}>{page.title}</a>)}
       </nav>
     </dialog>
-  </main>{playingIntro && <StudioIntro ready={loaded || failed} finish={finishIntro} reducedMotion={reducedMotion || mobile} />}</>;
+  </main>{playingIntro && <StudioIntro ready={loaded} failed={failed} finish={finishIntro} onRevealStart={startLensReveal} reducedMotion={reducedMotion} />}</>;
 }
 
 export default function App() {
