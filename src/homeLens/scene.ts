@@ -22,17 +22,41 @@ const navNodeIds: Record<string, PreviewId> = {
   Nav_Work: 'our-work',
 };
 
+const segmentSpecs: ReadonlyArray<{
+  id: PreviewId;
+  lines: string[];
+  centerAngle: number;
+  path: string;
+}> = [
+  { id: 'business-marketing', lines: ['BUSINESS', 'MARKETING'], centerAngle: (135 * Math.PI) / 180, path: '/services/' },
+  { id: 'shop-brand-films', lines: ['SHOP &', 'BRAND FILMS'], centerAngle: (45 * Math.PI) / 180, path: '/brand-films/' },
+  { id: 'weddings-events', lines: ['WEDDINGS', '& EVENTS'], centerAngle: (-45 * Math.PI) / 180, path: '/weddings-events/' },
+  { id: 'our-work', lines: ['OUR WORK'], centerAngle: (-135 * Math.PI) / 180, path: '/work/' },
+];
+
+const segmentPaths = Object.fromEntries(
+  segmentSpecs.map(spec => [spec.id, spec.path]),
+) as Record<PreviewId, string>;
+
 interface NavButtonState {
   id: PreviewId;
   mesh: THREE.Mesh;
   baseZ: number;
   press: number;
+  labelMaterial?: THREE.MeshBasicMaterial;
+  accentMaterial?: THREE.MeshBasicMaterial;
 }
 
-function createNavigationTexture(labelRadius: number, navigationRadius: number) {
+function createQuadrantLabelTexture(
+  lines: string[],
+  angle: number,
+  labelRadius: number,
+  outerRadius: number,
+  maxAnisotropy: number,
+) {
   const canvas = document.createElement('canvas');
-  canvas.width = 1536;
-  canvas.height = 1536;
+  canvas.width = 1024;
+  canvas.height = 1024;
   const context = canvas.getContext('2d');
 
   if (!context) throw new Error('Unable to create the lens navigation texture');
@@ -41,42 +65,53 @@ function createNavigationTexture(labelRadius: number, navigationRadius: number) 
   context.textAlign = 'center';
   context.textBaseline = 'middle';
   context.fillStyle = '#e5e4e2';
-  context.font = '500 38px "DM Sans", Arial, sans-serif';
+  const fontSize = lines.length > 1 ? 29 : 34;
+  context.font = `600 ${fontSize}px "Host Grotesk", "DM Sans", Arial, sans-serif`;
   context.shadowColor = 'rgba(0, 0, 0, 0.9)';
-  context.shadowBlur = 12;
+  context.shadowBlur = 7;
 
-  const drawCurvedLabel = (lines: string[], angle: number) => {
-    const center = canvas.width / 2;
-    const radius = (labelRadius / navigationRadius) * center;
-    lines.forEach((line, lineIndex) => {
-      const chars = line.split('');
-      const charWidths = chars.map(char => context.measureText(char).width);
-      const totalWidth = charWidths.reduce((sum, width) => sum + width, 0);
-      const radialOffset = (lineIndex - (lines.length - 1) / 2) * 42;
-      const span = totalWidth / Math.max(radius + radialOffset, 1);
-      chars.forEach((char, charIndex) => {
-        const previousWidth = charWidths.slice(0, charIndex).reduce((sum, width) => sum + width, 0);
-        const theta = angle - span / 2 + (previousWidth + charWidths[charIndex] / 2) / Math.max(radius + radialOffset, 1);
-        context.save();
-        context.translate(
-          center + Math.cos(theta) * (radius + radialOffset),
-          center - Math.sin(theta) * (radius + radialOffset),
-        );
-        context.rotate(-theta + Math.PI / 2);
-        context.fillText(char, 0, 0);
-        context.restore();
-      });
+  const center = canvas.width / 2;
+  const baseRadius = (labelRadius / outerRadius) * center;
+  const lineStep = 36;
+  const letterSpacing = 2.0;
+  const isBottomHalf = Math.sin(angle) < 0;
+
+  lines.forEach((line, lineIndex) => {
+    const chars = line.split('');
+    const charWidths = chars.map(char => context.measureText(char).width + letterSpacing);
+    const totalWidth = Math.max(0, charWidths.reduce((sum, width) => sum + width, 0) - letterSpacing);
+    // Keep line 0 visually above line 1 on both top and bottom halves of the bezel.
+    const radialOffset = isBottomHalf
+      ? (lineIndex - (lines.length - 1) / 2) * lineStep
+      : ((lines.length - 1) / 2 - lineIndex) * lineStep;
+    const radius = Math.max(baseRadius + radialOffset, 1);
+    let cursor = 0;
+
+    chars.forEach((char, charIndex) => {
+      const charAdvance = charWidths[charIndex];
+      const charCenterOffset = cursor + (charAdvance - letterSpacing) / 2;
+      cursor += charAdvance;
+
+      const arcOffset = (charCenterOffset - totalWidth / 2) / radius;
+      const theta = isBottomHalf ? angle + arcOffset : angle - arcOffset;
+
+      context.save();
+      context.translate(
+        center + Math.cos(theta) * radius,
+        center - Math.sin(theta) * radius,
+      );
+      context.rotate(isBottomHalf ? -Math.PI / 2 - theta : Math.PI / 2 - theta);
+      context.fillText(char, 0, 0);
+      context.restore();
     });
-  };
-
-  drawCurvedLabel(['BUSINESS', 'MARKETING'], 135 * Math.PI / 180);
-  drawCurvedLabel(['SHOP &', 'BRAND FILMS'], 45 * Math.PI / 180);
-  drawCurvedLabel(['WEDDINGS', '& EVENTS'], -45 * Math.PI / 180);
-  drawCurvedLabel(['OUR WORK'], -135 * Math.PI / 180);
+  });
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = 8;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = maxAnisotropy;
   texture.needsUpdate = true;
   return texture;
 }
@@ -129,6 +164,7 @@ function disposeModel(root: THREE.Object3D) {
 
 export interface HomeLensMountOptions {
   deferReveal?: boolean;
+  onNavigate?: (path: string) => void;
 }
 
 export async function mountHomeLensScene(
@@ -347,7 +383,22 @@ export async function mountHomeLensScene(
   const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.98;
   const navigationInnerRadius = Math.min(measuredInnerRetainingSize.x, measuredInnerRetainingSize.y) * 0.5;
   const navigationOuterRadius = Math.min(measuredOuterRimSize.x, measuredOuterRimSize.y) * 0.5;
-  const navigationLabelRadius = (navigationInnerRadius + navigationOuterRadius) * 0.5;
+  const measuredNavOuterRadius = Array.from(navButtons.values()).reduce((maxR, button) => {
+    button.mesh.geometry.computeBoundingBox();
+    const box = button.mesh.geometry.boundingBox;
+    if (!box) return maxR;
+    return Math.max(
+      maxR,
+      Math.abs(box.min.x),
+      Math.abs(box.max.x),
+      Math.abs(box.min.y),
+      Math.abs(box.max.y),
+    );
+  }, 0);
+  const buttonBezelOuterRadius = measuredNavOuterRadius > navigationInnerRadius
+    ? Math.min(measuredNavOuterRadius, navigationOuterRadius)
+    : navigationOuterRadius;
+  const navigationLabelRadius = (navigationInnerRadius + buttonBezelOuterRadius) * 0.5;
   const normalizedModelBounds = new THREE.Box3().setFromObject(model);
   const frontZ = (normalizedModelBounds.max.z - lensHolder.position.z) / lensHolder.scale.z;
   const depthStep = measuredOuterSize.z > 0 ? measuredOuterSize.z * 0.12 : 0.003;
@@ -489,91 +540,78 @@ export async function mountHomeLensScene(
   highlight.visible = true;
   opticalStack.add(highlight);
 
-  let navigationTexture = createNavigationTexture(navigationLabelRadius, navigationOuterRadius);
-  const navigationGeometry = new THREE.CircleGeometry(navigationOuterRadius, 128);
-  const navigationMaterial = new THREE.MeshBasicMaterial({
-    map: navigationTexture,
-    transparent: true,
-    depthWrite: false,
-    alphaTest: 0.02,
-    toneMapped: false,
-  });
-  const navigationOverlay = new THREE.Mesh(navigationGeometry, navigationMaterial);
-  navigationOverlay.name = 'LensNavigationLabels';
-  navigationOverlay.position.z = frontZ + depthStep * 5;
-  navigationOverlay.renderOrder = 6;
-  navigationOverlay.visible = false;
-  opticalStack.add(navigationOverlay);
-
-  const segmentDefinitions: Array<{ id: PreviewId; centerAngle: number }> = [
-    { id: 'business-marketing', centerAngle: 135 * Math.PI / 180 },
-    { id: 'shop-brand-films', centerAngle: 45 * Math.PI / 180 },
-    { id: 'weddings-events', centerAngle: -45 * Math.PI / 180 },
-    { id: 'our-work', centerAngle: -135 * Math.PI / 180 },
-  ];
-  const navigationHitMeshes: THREE.Mesh[] = [];
   const quadrantArc = Math.PI * 0.5;
   const sectorGap = quadrantArc * 0.08;
-  segmentDefinitions.forEach(({ id, centerAngle }) => {
+  const labelAlabaster = new THREE.Color(0xdad9d6);
+  const labelActiveTint = new THREE.Color(0xf4dce2);
+
+  segmentSpecs.forEach(({ id, lines, centerAngle }) => {
+    const button = navButtons.get(id);
+    if (!button) return;
+
+    button.mesh.geometry.computeBoundingBox();
+    const buttonFrontZ = button.mesh.geometry.boundingBox?.max.z ?? 0.142;
+
     const sectorStart = centerAngle - quadrantArc * 0.5 + sectorGap * 0.5;
     const sectorLength = quadrantArc - sectorGap;
-    const hitGeometry = new THREE.RingGeometry(
+    const labelTexture = createQuadrantLabelTexture(
+      lines,
+      centerAngle,
+      navigationLabelRadius,
+      buttonBezelOuterRadius,
+      maxAnisotropy,
+    );
+    const labelGeometry = new THREE.RingGeometry(
       navigationInnerRadius,
-      navigationOuterRadius,
+      buttonBezelOuterRadius,
       64,
       1,
       sectorStart,
       sectorLength,
     );
-    const hitMaterial = new THREE.MeshBasicMaterial({
+    const labelMaterial = new THREE.MeshBasicMaterial({
+      map: labelTexture,
+      color: labelAlabaster.clone(),
       transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      colorWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const hitMesh = new THREE.Mesh(hitGeometry, hitMaterial);
-    hitMesh.name = `NavigationHit-${id}`;
-    hitMesh.position.z = frontZ + depthStep * 6;
-    hitMesh.renderOrder = 7;
-    hitMesh.userData.previewId = id;
-    navigationHitMeshes.push(hitMesh);
-    opticalStack.add(hitMesh);
-  });
-
-  const selectionArcs = new Map<PreviewId, THREE.Mesh>();
-  segmentDefinitions.forEach(({ id, centerAngle }) => {
-    const selectionArc = new THREE.TorusGeometry(
-      navigationLabelRadius,
-      (navigationOuterRadius - navigationInnerRadius) * 0.04,
-      8,
-      96,
-      quadrantArc * 0.72,
-    );
-    selectionArc.rotateZ(centerAngle - quadrantArc * 0.36);
-    const selectionMaterial = new THREE.MeshBasicMaterial({
-      color: 0x9b2946,
-      transparent: true,
-      opacity: id === 'business-marketing' ? 0.95 : 0,
+      opacity: 0.84,
       depthWrite: false,
       toneMapped: false,
     });
-    const selection = new THREE.Mesh(selectionArc, selectionMaterial);
-    selection.name = `NavigationSelection-${id}`;
-    selection.position.z = frontZ + depthStep * 7;
-    selection.renderOrder = 8;
-    selectionArcs.set(id, selection);
-    opticalStack.add(selection);
+    const labelMesh = new THREE.Mesh(labelGeometry, labelMaterial);
+    labelMesh.name = `BezelLabel-${id}`;
+    labelMesh.position.z = buttonFrontZ + 0.0014;
+    labelMesh.renderOrder = 6;
+    labelMesh.raycast = () => {};
+    button.mesh.add(labelMesh);
+    button.labelMaterial = labelMaterial;
+
+    const accentArcRadius = navigationInnerRadius + (buttonBezelOuterRadius - navigationInnerRadius) * 0.08;
+    const accentGeometry = new THREE.TorusGeometry(
+      accentArcRadius,
+      (buttonBezelOuterRadius - navigationInnerRadius) * 0.022,
+      8,
+      72,
+      quadrantArc * 0.56,
+    );
+    accentGeometry.rotateZ(centerAngle - quadrantArc * 0.28);
+    const accentMaterial = new THREE.MeshBasicMaterial({
+      color: 0x9b2946,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const accentMesh = new THREE.Mesh(accentGeometry, accentMaterial);
+    accentMesh.name = `BezelAccent-${id}`;
+    accentMesh.position.z = buttonFrontZ + 0.002;
+    accentMesh.renderOrder = 7;
+    accentMesh.raycast = () => {};
+    button.mesh.add(accentMesh);
+    button.accentMaterial = accentMaterial;
   });
 
   lensHolder.add(opticalStack);
-  // Part 3 enables only the optical preview layers. Navigation typography and
-  // generated hit geometry remain disabled; interaction uses the real GLB
-  // Nav_* meshes introduced in Part 2.
   opticalStack.visible = true;
-  navigationOverlay.visible = false;
-  navigationHitMeshes.forEach(mesh => { mesh.visible = false; });
-  selectionArcs.forEach(mesh => { mesh.visible = false; });
   irisBlades.forEach(blade => { blade.visible = true; });
 
   const ambient = new THREE.AmbientLight(0x536878, 0.12);
@@ -668,16 +706,73 @@ export async function mountHomeLensScene(
     }
   }
 
-  function findPreviewAtPointer(event: PointerEvent) {
+  let downHit: { id: PreviewId | null; x: number; y: number } | null = null;
+  let lastNavigationAt = 0;
+
+  function hitTestClient(clientX: number, clientY: number): PreviewId | null {
     const rect = canvas.getBoundingClientRect();
-    pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    lensHolder.updateMatrixWorld(true);
     raycaster.setFromCamera(pointer, camera);
     const hit = raycaster.intersectObjects(navRaycastTargets, false)[0];
-    setCandidate(hit ? navNodeIds[hit.object.name] : null);
+    return hit ? navNodeIds[hit.object.name] : null;
+  }
+
+  function navigateToButton(id: PreviewId) {
+    const now = performance.now();
+    if (now - lastNavigationAt < 350) return;
+    lastNavigationAt = now;
+    const path = segmentPaths[id];
+    if (options.onNavigate) {
+      options.onNavigate(path);
+    } else {
+      window.location.assign(path);
+    }
+  }
+
+  function findPreviewAtPointer(event: PointerEvent) {
+    if (event.pointerType === 'touch' && event.buttons === 0) return;
+    setCandidate(hitTestClient(event.clientX, event.clientY));
+  }
+
+  function onPointerDown(event: PointerEvent) {
+    const hitId = hitTestClient(event.clientX, event.clientY);
+    downHit = { id: hitId, x: event.clientX, y: event.clientY };
+    if (event.pointerType !== 'mouse' && hitId) {
+      candidateButton = hitId;
+      candidateSince = performance.now() - HOVER_INTENT_MS;
+      activeButton = hitId;
+      if (hitId !== displayedPreview) {
+        pendingPreview = hitId;
+        previewOpacityTarget = 0;
+      }
+      queuedClose = false;
+      playOpenAnimation();
+    }
+  }
+
+  function onPointerUp(event: PointerEvent) {
+    if (event.pointerType === 'mouse' || !downHit) return;
+    const moved = Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y);
+    if (moved >= 20) return;
+    const hitId = hitTestClient(event.clientX, event.clientY) ?? downHit.id;
+    downHit = null;
+    if (hitId) navigateToButton(hitId);
+  }
+
+  function onClick(event: MouseEvent) {
+    const fallbackId = downHit && Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y) < 20
+      ? downHit.id
+      : null;
+    const hitId = hitTestClient(event.clientX, event.clientY) ?? fallbackId;
+    downHit = null;
+    if (hitId) navigateToButton(hitId);
   }
 
   function closePreview() {
+    downHit = null;
     setCandidate(null);
   }
 
@@ -702,6 +797,13 @@ export async function mountHomeLensScene(
       const targetPress = button.id === activeButton ? 1 : 0;
       button.press += (targetPress - button.press) * buttonEase;
       button.mesh.position.z = button.baseZ - BUTTON_PRESS_DEPTH * button.press;
+      if (button.labelMaterial) {
+        button.labelMaterial.opacity = 0.84 + 0.16 * button.press;
+        button.labelMaterial.color.lerpColors(labelAlabaster, labelActiveTint, button.press);
+      }
+      if (button.accentMaterial) {
+        button.accentMaterial.opacity = button.press * 0.92;
+      }
       const materials = Array.isArray(button.mesh.material)
         ? button.mesh.material
         : [button.mesh.material];
@@ -781,7 +883,11 @@ export async function mountHomeLensScene(
     cancelAnimationFrame(animationFrame);
     if (ENABLE_LENS_INTERACTION) {
       canvas.removeEventListener('pointermove', findPreviewAtPointer);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', closePreview);
       canvas.removeEventListener('pointerleave', closePreview);
+      canvas.removeEventListener('click', onClick);
     }
     signal.removeEventListener('abort', dispose);
     mixer.removeEventListener('finished', onMixerFinished);
@@ -789,7 +895,6 @@ export async function mountHomeLensScene(
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
     Object.values(previewTextures).forEach(texture => texture.dispose());
-    navigationTexture.dispose();
     previewGeometry.dispose();
     previewMaterial.dispose();
     glassGeometry.dispose();
@@ -798,8 +903,6 @@ export async function mountHomeLensScene(
     coatingMaterial.dispose();
     highlightGeometry.dispose();
     highlightMaterial.dispose();
-    navigationGeometry.dispose();
-    navigationMaterial.dispose();
     scene.clear();
     environmentTarget.dispose();
     renderer.dispose();
@@ -819,7 +922,11 @@ export async function mountHomeLensScene(
   signal.addEventListener('abort', dispose, { once: true });
   if (ENABLE_LENS_INTERACTION) {
     canvas.addEventListener('pointermove', findPreviewAtPointer, { passive: true });
+    canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
+    canvas.addEventListener('pointerup', onPointerUp, { passive: true });
+    canvas.addEventListener('pointercancel', closePreview, { passive: true });
     canvas.addEventListener('pointerleave', closePreview, { passive: true });
+    canvas.addEventListener('click', onClick);
   }
   resizeObserver.observe(host);
   fit();

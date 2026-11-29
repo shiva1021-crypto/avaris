@@ -4,18 +4,22 @@ import './homeLens/home-lens.css';
 export default function HomeLensDial({
   onReady,
   onError,
+  onNavigate,
   deferReveal = false,
   revealed = true,
 }: {
   onReady(): void;
   onError(): void;
+  onNavigate?(path: string): void;
   deferReveal?: boolean;
   revealed?: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<{ dispose(): void; reveal(): void } | undefined>(undefined);
   const revealedRef = useRef(revealed);
+  const onNavigateRef = useRef(onNavigate);
   revealedRef.current = revealed;
+  onNavigateRef.current = onNavigate;
 
   useEffect(() => {
     if (revealed) {
@@ -28,7 +32,12 @@ export default function HomeLensDial({
     const controller = new AbortController();
     let mountedScene: { dispose(): void; reveal(): void } | undefined;
     import('./homeLens/scene')
-      .then(module => module.mountHomeLensScene(host.current!, controller.signal, { deferReveal }))
+      .then(module =>
+        module.mountHomeLensScene(host.current!, controller.signal, {
+          deferReveal,
+          onNavigate: path => onNavigateRef.current?.(path),
+        }),
+      )
       .then(handle => {
         mountedScene = handle;
         sceneRef.current = handle;

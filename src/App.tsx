@@ -98,7 +98,7 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
       {currentPage.details && <p>{currentPage.details}</p>}
       {currentPage.path !== '/contact/' && <a href="/contact/">Contact us ↗</a>}
     </section> : <>
-    <HomeLensDial onReady={ready} onError={fail} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
+    <HomeLensDial onReady={ready} onError={fail} onNavigate={navigate} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
     {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
     {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
