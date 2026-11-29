@@ -3,7 +3,7 @@
   inset: 0;
   z-index: 1;
   overflow: hidden;
-  background: #040507;
+  background: #0a0a0a;
 }
 
 .home-environment {
@@ -11,7 +11,7 @@
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background: #040507;
+  background: #0a0a0a;
 }
 
 .home-lens-canvas-host {
@@ -39,13 +39,13 @@
 }
 
 .home-hero-left {
-  left: clamp(28px, 6.2vw, 96px);
-  max-width: min(26vw, 360px);
+  left: clamp(24px, 4.5vw, 72px);
+  max-width: min(21vw, 310px);
 }
 
 .home-hero-right {
-  right: clamp(28px, 6.2vw, 96px);
-  max-width: min(24vw, 320px);
+  right: clamp(24px, 4.5vw, 72px);
+  max-width: min(20vw, 290px);
   text-align: right;
 }
 

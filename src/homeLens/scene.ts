@@ -21,7 +21,7 @@ const CYCLE_ORDER: readonly PreviewId[] = [
   'our-work',
 ];
 
-const BASE_EXPOSURE = 1.24;
+const BASE_EXPOSURE = 1.32;
 
 const navNodeIds: Record<string, PreviewId> = {
   Nav_Business: 'business-marketing',
@@ -115,7 +115,7 @@ export async function mountHomeLensScene(
     antialias: true,
     powerPreference: 'high-performance',
   });
-  renderer.setClearColor(0x040507, 1);
+  renderer.setClearColor(0x0a0a0a, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
@@ -131,7 +131,7 @@ export async function mountHomeLensScene(
   environment.dispose();
   pmrem.dispose();
   scene.environment = environmentTarget.texture;
-  scene.environmentIntensity = 0.58;
+  scene.environmentIntensity = 0.78;
 
   const marketingCamera = digitalSceneConfig.rooms.marketing;
   const camera = new THREE.PerspectiveCamera(
@@ -140,7 +140,7 @@ export async function mountHomeLensScene(
     homeLensConfig.camera.near,
     homeLensConfig.camera.far,
   );
-  const heroCamPos = new THREE.Vector3(0, 1.38, mobile ? 7.6 : 6.9);
+  const heroCamPos = new THREE.Vector3(0, 1.48, mobile ? 7.6 : 6.9);
   const heroCamLook = new THREE.Vector3(0, 1.52, -1.1);
   camera.position.copy(heroCamPos);
   camera.lookAt(heroCamLook);
@@ -251,8 +251,8 @@ export async function mountHomeLensScene(
   openAction.time = 0;
   mixer.update(0);
 
-  const baseScale = mobile ? 1.72 : 2.02;
-  const baseLensY = mobile ? 1.56 : 1.58;
+  const baseScale = mobile ? 2.48 : 3.22;
+  const baseLensY = mobile ? 1.54 : 1.52;
   const baseLensZ = -1.1;
   const downScale = mobile ? 0.72 : 0.80;
 
@@ -355,63 +355,21 @@ export async function mountHomeLensScene(
   lensHolder.updateMatrixWorld(true);
   scene.add(lensHolder);
 
-  // Single-pass procedural obsidian studio floor shader (zero double-render lag).
-  const floorGroup = new THREE.Group();
-  floorGroup.name = 'MYBIHeroStudioFloor';
-
-  const floorGeo = new THREE.PlaneGeometry(16, 12);
-  const floorMat = new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    toneMapped: false,
-    uniforms: {
-      uSheenColor: { value: new THREE.Color(0x2d3035) },
-      uRingColor: { value: new THREE.Color(0xe5e4e2) },
-      uOpacity: { value: 1 },
-      uBeamStrength: { value: 0 },
-    },
-    vertexShader: /* glsl */ `
-      varying vec2 vUv;
-      void main() {
-        vUv = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uSheenColor;
-      uniform vec3 uRingColor;
-      uniform float uOpacity;
-      uniform float uBeamStrength;
-      varying vec2 vUv;
-      void main() {
-        vec2 p = vUv * 2.0 - 1.0;
-        float dist = length(p * vec2(1.0, 1.25));
-        float sheen = pow(smoothstep(1.0, 0.0, dist), 2.8) * 0.42;
-        float coreShadow = 1.0 - smoothstep(0.05, 0.32, dist);
-        float horizonRing = smoothstep(0.008, 0.0, abs(dist - 0.34)) * (0.14 + uBeamStrength * 0.16);
-        float centerPool = exp(-dist * dist * 16.0) * 0.18 * uBeamStrength;
-        vec3 col = mix(uSheenColor * sheen, vec3(0.012, 0.014, 0.018), coreShadow * 0.65);
-        col += uRingColor * (horizonRing + centerPool);
-        float alpha = clamp((sheen + horizonRing + centerPool + coreShadow * 0.25) * uOpacity, 0.0, 0.92);
-        gl_FragColor = vec4(col, alpha);
-      }
-    `,
-  });
-  const floorPlane = new THREE.Mesh(floorGeo, floorMat);
-  floorPlane.rotation.x = -Math.PI / 2;
-  floorPlane.position.set(0, 0, baseLensZ);
-  floorGroup.add(floorPlane);
-  scene.add(floorGroup);
-
-  // Top, left, and right neutral studio lights to preserve solid-black contrast
-  // while sculpting crisp specular edges on the lens bezel and grip ridges.
-  const ambient = new THREE.AmbientLight(0xd8d8d6, 0.12);
-  const topLight = new THREE.DirectionalLight(0xf5f5f3, 2.35);
-  topLight.position.set(0, 7.2, 2.2);
-  const leftLight = new THREE.DirectionalLight(0xededeb, 2.05);
-  leftLight.position.set(-6.5, 2.2, 3.2);
-  const rightLight = new THREE.DirectionalLight(0xe5e4e2, 1.75);
-  rightLight.position.set(6.5, 2.2, 3.2);
+  // Balanced studio lighting across top, bottom, left, and right to reveal
+  // the lens's true original surface colors, chamfer edges, and lower knurling.
+  const ambient = new THREE.AmbientLight(0xdedede, 0.24);
+  const topLight = new THREE.DirectionalLight(0xf6f6f4, 2.1);
+  topLight.position.set(-0.4, 7.2, 3.6);
+  const bottomLight = new THREE.DirectionalLight(0xf0f0ee, 1.65);
+  bottomLight.position.set(0, -5.8, 3.8);
+  const leftLight = new THREE.DirectionalLight(0xf2f2f0, 2.15);
+  leftLight.position.set(-6.2, 1.4, 4.2);
+  const rightLight = new THREE.DirectionalLight(0xededeb, 1.95);
+  rightLight.position.set(6.2, 1.4, 4.2);
+  const bottomLeftLight = new THREE.PointLight(0xf2f2f0, 7.5, 14, 1.8);
+  bottomLeftLight.position.set(-4.2, -2.4, 3.4);
+  const bottomRightLight = new THREE.PointLight(0xf2f2f0, 7.5, 14, 1.8);
+  bottomRightLight.position.set(4.2, -2.4, 3.4);
   const projectorGlow = new THREE.PointLight(0xe5e4e2, 0, 8.5, 1.8);
   projectorGlow.position.set(0, 0.95, digitalSceneConfig.globe.position[2]);
 
@@ -433,8 +391,11 @@ export async function mountHomeLensScene(
   scene.add(
     ambient,
     topLight,
+    bottomLight,
     leftLight,
     rightLight,
+    bottomLeftLight,
+    bottomRightLight,
     projectorGlow,
     globeSpotlight,
     globeSpotlight.target,
@@ -718,7 +679,6 @@ export async function mountHomeLensScene(
         idleYaw + pointerX * 0.13,
         pointerX * -0.02,
       );
-      floorPlane.position.z = baseLensZ;
 
       camera.fov = narrowViewport ? 50 : 40;
       camera.position.copy(heroCamPos);
@@ -774,7 +734,6 @@ export async function mountHomeLensScene(
         THREE.MathUtils.lerp(freezePos.y, downLensY, eEase),
         THREE.MathUtils.lerp(freezePos.z, currentProjectorZ, eEase),
       );
-      floorPlane.position.z = lensHolder.position.z;
       projector?.setBeamOrigin(0, downApertureTopY, lensHolder.position.z);
 
       const holoAppearance = eEase > 0.36 ? Math.min(1, (eEase - 0.36) / 0.56) : 0;
@@ -790,8 +749,6 @@ export async function mountHomeLensScene(
         const beamFade = Math.max(0, 1 - eased * 2.1) * holoAppearance;
         const holoFade = Math.max(0, 1 - eased * 1.4);
         projector?.setTransitionState(holoFade, beamFade, 1);
-        floorMat.uniforms.uBeamStrength.value = beamFade;
-        floorMat.uniforms.uOpacity.value = Math.max(0, 1 - eased * 1.25);
         projectorGlow.intensity = 4.2 * beamFade;
         lensHolder.position.y -= eased * 0.14;
 
@@ -809,7 +766,6 @@ export async function mountHomeLensScene(
         }
       } else {
         projector?.setTransitionState(1, holoAppearance, holoAppearance);
-        floorMat.uniforms.uBeamStrength.value = holoAppearance;
         projectorGlow.intensity = 4.2 * holoAppearance;
       }
 
@@ -883,8 +839,6 @@ export async function mountHomeLensScene(
     previewGeometry.dispose();
     previewMaterial.dispose();
     projector?.dispose();
-    floorGeo.dispose();
-    floorMat.dispose();
     scene.clear();
     environmentTarget.dispose();
     renderer.dispose();
