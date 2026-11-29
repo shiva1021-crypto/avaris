@@ -18,7 +18,7 @@ export interface LiveStudioPortal {
   readonly texture: THREE.Texture;
   readonly isReady: () => boolean;
   setRoom(id: PreviewId): void;
-  updateAndRender(delta: number, elapsed: number): void;
+  updateAndRender(delta: number, elapsed: number, forceHighRate?: boolean): void;
   dispose(): void;
 }
 
@@ -28,7 +28,7 @@ export async function createLiveStudioPortal(
   mobile: boolean,
   signal: AbortSignal,
 ): Promise<LiveStudioPortal> {
-  const size = mobile ? 512 : 768;
+  const size = mobile ? 384 : 512;
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -59,10 +59,20 @@ export async function createLiveStudioPortal(
   let globe: GlobeHandle | undefined;
   let weddingsEvents: WeddingsEventsHandle | undefined;
   let brandFilms: BrandFilmsHandle | undefined;
+  let brandFilmsStarted = false;
   let coreReady = false;
   let disposed = false;
   let activeRoomId: StudioRoomId = 'marketing';
   let lastRenderedRoomId: StudioRoomId | null = null;
+  let timeSinceRender = 1;
+  let accumulatedDelta = 0;
+
+  function syncRoomVisibility(roomId: StudioRoomId) {
+    if (globe) globe.root.visible = roomId === 'marketing';
+    if (workCube) workCube.root.visible = roomId === 'work';
+    if (weddingsEvents) weddingsEvents.root.visible = roomId === 'weddings-events';
+    if (brandFilms) brandFilms.root.visible = roomId === 'brand-films';
+  }
 
   function applyRoomCamera(roomId: StudioRoomId, elapsed: number) {
     const { hub } = digitalSceneConfig;
@@ -72,7 +82,6 @@ export async function createLiveStudioPortal(
     const rightX = Math.cos(cfg.yaw);
     const rightZ = Math.sin(cfg.yaw);
 
-    // Subtle live studio camera drift inside the portal
     const driftX = Math.sin(elapsed * 0.45) * 0.08;
     const driftY = Math.cos(elapsed * 0.36) * 0.035;
 
@@ -95,7 +104,23 @@ export async function createLiveStudioPortal(
     portalCamera.updateMatrixWorld(true);
   }
 
-  // Stage 1 core rooms are already preloaded in CacheStorage by assets.ts
+  function startBrandFilmsLoad() {
+    if (brandFilmsStarted || disposed || signal.aborted) return;
+    brandFilmsStarted = true;
+    void loadBrandFilmsSet(signal, mobile)
+      .then(handle => {
+        if (disposed || signal.aborted) {
+          handle.dispose();
+          return;
+        }
+        brandFilms = handle;
+        brandFilms.root.visible = activeRoomId === 'brand-films';
+        brandFilms.setMotionEnabled(true);
+        portalScene.add(brandFilms.root);
+      })
+      .catch(() => {});
+  }
+
   const globePromise = loadGlobe(signal, { includeSurface: true, includeRings: false })
     .then(handle => {
       if (disposed || signal.aborted) {
@@ -103,7 +128,7 @@ export async function createLiveStudioPortal(
         return;
       }
       globe = handle;
-      globe.root.visible = true;
+      globe.root.visible = activeRoomId === 'marketing';
       globe.setMotionEnabled(true);
       portalScene.add(globe.root);
       coreReady = true;
@@ -122,46 +147,67 @@ export async function createLiveStudioPortal(
         return;
       }
       weddingsEvents = handle;
-      weddingsEvents.root.visible = true;
+      weddingsEvents.root.visible = activeRoomId === 'weddings-events';
       weddingsEvents.setMotionEnabled(true);
       portalScene.add(weddingsEvents.root);
     })
     .catch(() => {});
 
-  // Stage 2 (Option A): warm up heavy Brand Films GLB in background
-  void loadBrandFilmsSet(signal, mobile)
-    .then(handle => {
-      if (disposed || signal.aborted) {
-        handle.dispose();
-        return;
-      }
-      brandFilms = handle;
-      brandFilms.root.visible = true;
-      brandFilms.setMotionEnabled(true);
-      portalScene.add(brandFilms.root);
-    })
-    .catch(() => {});
+  // Defer parsing the heavy 37.8 MB Brand Films GLB until after initial mount settles
+  const brandFilmsTimer = window.setTimeout(startBrandFilmsLoad, 900);
 
   await Promise.all([globePromise, weddingPromise]);
+  if (disposed || signal.aborted) {
+    window.clearTimeout(brandFilmsTimer);
+    return {
+      texture: portalTarget.texture,
+      isReady: () => false,
+      setRoom() {},
+      updateAndRender() {},
+      dispose() {},
+    };
+  }
+
+  // Pre-compile portal shaders for every core room while still behind the intro veil
+  // so hovering/opening the lens never stalls to compile materials.
+  if (globe) globe.root.visible = true;
+  if (workCube) workCube.root.visible = true;
+  if (weddingsEvents) weddingsEvents.root.visible = true;
   applyRoomCamera(activeRoomId, 0);
+  await renderer.compileAsync(portalScene, portalCamera);
+  syncRoomVisibility(activeRoomId);
 
   return {
     texture: portalTarget.texture,
     isReady: () => coreReady,
     setRoom(id: PreviewId) {
-      activeRoomId = PREVIEW_TO_ROOM[id];
+      const nextRoom = PREVIEW_TO_ROOM[id];
+      if (nextRoom !== activeRoomId) {
+        activeRoomId = nextRoom;
+        syncRoomVisibility(activeRoomId);
+        timeSinceRender = 1;
+        if (nextRoom === 'brand-films') startBrandFilmsLoad();
+      }
     },
-    updateAndRender(delta: number, elapsed: number) {
+    updateAndRender(delta: number, elapsed: number, forceHighRate = false) {
       if (disposed) return;
 
-      const stepDelta = lastRenderedRoomId === activeRoomId ? delta : Math.max(delta, 0.016);
+      accumulatedDelta += delta;
+      timeSinceRender += delta;
+      const roomChanged = lastRenderedRoomId !== activeRoomId;
+      const minInterval = forceHighRate ? 0 : 1 / 30;
+      if (!roomChanged && timeSinceRender < minInterval) return;
+
+      const stepDelta = roomChanged ? Math.max(accumulatedDelta, 0.016) : Math.min(accumulatedDelta, 0.08);
+      accumulatedDelta = 0;
+      timeSinceRender = 0;
       lastRenderedRoomId = activeRoomId;
 
       room.update(stepDelta, elapsed);
-      globe?.update(stepDelta, room.globeSpotlight);
-      workCube.update(stepDelta);
-      weddingsEvents?.update(stepDelta);
-      brandFilms?.update(stepDelta);
+      if (activeRoomId === 'marketing') globe?.update(stepDelta, room.globeSpotlight);
+      else if (activeRoomId === 'work') workCube.update(stepDelta);
+      else if (activeRoomId === 'weddings-events') weddingsEvents?.update(stepDelta);
+      else if (activeRoomId === 'brand-films') brandFilms?.update(stepDelta);
 
       applyRoomCamera(activeRoomId, elapsed);
 
@@ -177,6 +223,7 @@ export async function createLiveStudioPortal(
     dispose() {
       if (disposed) return;
       disposed = true;
+      window.clearTimeout(brandFilmsTimer);
       portalTarget.dispose();
       room.dispose();
       globe?.dispose();

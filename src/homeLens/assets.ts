@@ -1,7 +1,7 @@
 import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
 import { digitalSceneConfig } from '../digitalScene/config';
 
-export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Final.glb';
+export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Graphite_Final.glb';
 
 export const HOME_LENS_PREVIEW_SOURCES = {
   'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
@@ -45,7 +45,7 @@ const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
 ];
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
-  [HOME_LENS_MODEL_URL]: 18_512_720,
+  [HOME_LENS_MODEL_URL]: 18_354_408,
   [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 1_941_000,
   [HOME_LENS_PREVIEW_SOURCES['shop-brand-films']]: 113_000,
   [HOME_LENS_PREVIEW_SOURCES['weddings-events']]: 58_000,

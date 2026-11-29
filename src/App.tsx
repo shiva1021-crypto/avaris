@@ -44,7 +44,17 @@ function handleInternalLink(event: MouseEvent<HTMLAnchorElement>, href: string, 
   navigate(href);
 }
 
-function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigate }) {
+function StudioApp({
+  pathname,
+  navigate,
+  transitioning = false,
+  onPrepareRouteTransition,
+}: {
+  pathname: string;
+  navigate: Navigate;
+  transitioning?: boolean;
+  onPrepareRouteTransition?: (path: string) => Promise<void>;
+}) {
   const currentPage = pages.find(page => page.path === pathname);
   const isServicesPage = Boolean(currentPage);
   const arrival = useRef<HTMLDivElement>(null);
@@ -66,10 +76,13 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
   const playingIntro = intro;
   const ready = useRef(() => setLoaded(true)).current;
   const fail = useRef(() => setFailed(true)).current;
-  const startLensTransition = useCallback(() => {
+  const startLensTransition = useCallback((path: string) => {
+    if (onPrepareRouteTransition) {
+      return onPrepareRouteTransition(path);
+    }
     try { sessionStorage.setItem('avaris-lens-transition', '1'); } catch { /* Storage may be unavailable. */ }
     return preloadDestinationStudio();
-  }, []);
+  }, [onPrepareRouteTransition]);
 
   useEffect(() => {
     if (!isServicesPage) {
@@ -109,7 +122,7 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
     return () => context.revert();
   }, [mobile, playingIntro, reducedMotion]);
 
-  return <><main inert={playingIntro} ref={shell} id={isServicesPage ? 'services' : 'home'} className={isServicesPage ? 'services-page' : `homepage ${loaded ? 'is-ready' : ''} ${mobile ? 'is-static-mobile' : ''}`}>
+  return <><main inert={playingIntro} ref={shell} id={isServicesPage ? 'services' : 'home'} className={isServicesPage ? 'services-page' : `homepage ${loaded ? 'is-ready' : ''} ${mobile ? 'is-static-mobile' : ''} ${transitioning ? 'is-transitioning' : ''}`}>
     {isServicesPage && <div className="services-ambience" aria-hidden="true"><div className="studio-background" /><StudioAtmosphere reducedMotion={reducedMotion || mobile} fullBackdrop /></div>}
     <header className="site-header">
       <a className="brand" href="/" aria-label="MYBI Digital home" onClick={event => handleInternalLink(event, '/', navigate)}><img className="brand-mark" src="/mybi-titanium.png" alt="" /></a>
@@ -140,6 +153,28 @@ function StudioApp({ pathname, navigate }: { pathname: string; navigate: Navigat
 
 export default function App() {
   const [pathname, setPathname] = useState(() => normalizePath(window.location.pathname));
+  const [transitionTarget, setTransitionTarget] = useState<{ path: string; room: StudioRoomId } | null>(null);
+  const overlayReadyResolver = useRef<(() => void) | null>(null);
+
+  const handleOverlaySceneReady = useCallback(() => {
+    overlayReadyResolver.current?.();
+    overlayReadyResolver.current = null;
+  }, []);
+
+  const startOverlayTransition = useCallback((href: string) => {
+    const nextPath = normalizePath(new URL(href, window.location.href).pathname);
+    const targetRoom = STUDIO_ROUTES[nextPath];
+    if (!targetRoom) {
+      return preloadDestinationStudio();
+    }
+    const sceneReadyPromise = new Promise<void>(resolve => {
+      overlayReadyResolver.current?.();
+      overlayReadyResolver.current = resolve;
+    });
+    setTransitionTarget({ path: nextPath, room: targetRoom });
+    return Promise.all([preloadDestinationStudio(), sceneReadyPromise]).then(() => {});
+  }, []);
+
   const navigate = useCallback<Navigate>(href => {
     const url = new URL(href, window.location.href);
     if (url.origin !== window.location.origin) {
@@ -147,6 +182,9 @@ export default function App() {
       return;
     }
     const nextPath = normalizePath(url.pathname);
+    setTransitionTarget(null);
+    overlayReadyResolver.current?.();
+    overlayReadyResolver.current = null;
     if (nextPath === normalizePath(window.location.pathname) && url.search === window.location.search && url.hash === window.location.hash) return;
     window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
     setPathname(nextPath);
@@ -156,6 +194,9 @@ export default function App() {
   useEffect(() => {
     const onPopState = () => {
       const nextPath = normalizePath(window.location.pathname);
+      setTransitionTarget(null);
+      overlayReadyResolver.current?.();
+      overlayReadyResolver.current = null;
       setPathname(currentPath => STUDIO_ROUTES[currentPath] && STUDIO_ROUTES[nextPath] ? currentPath : nextPath);
     };
     window.addEventListener('popstate', onPopState);
@@ -163,11 +204,32 @@ export default function App() {
   }, []);
 
   const initialStudioRoom = STUDIO_ROUTES[pathname];
+  const activeStudioRoom = transitionTarget?.room ?? initialStudioRoom;
   const isStudioRoomPage = Boolean(initialStudioRoom);
-  if (isStudioRoomPage) {
-    return <Suspense fallback={<div className="lens-blackout lens-arrival" aria-hidden="true" />}><DigitalMarketingPage initialRoom={initialStudioRoom} navigate={navigate} /></Suspense>;
-  }
-  return <StudioApp pathname={pathname} navigate={navigate} />;
+
+  return (
+    <>
+      {activeStudioRoom && (
+        <Suspense fallback={isStudioRoomPage ? <div className="lens-blackout lens-arrival" aria-hidden="true" /> : null}>
+          <DigitalMarketingPage
+            key="studio-room"
+            initialRoom={activeStudioRoom}
+            navigate={navigate}
+            suppressArrivalVeil={Boolean(transitionTarget)}
+            onSceneReady={handleOverlaySceneReady}
+          />
+        </Suspense>
+      )}
+      {!isStudioRoomPage && (
+        <StudioApp
+          pathname={pathname}
+          navigate={navigate}
+          transitioning={Boolean(transitionTarget)}
+          onPrepareRouteTransition={startOverlayTransition}
+        />
+      )}
+    </>
+  );
 }
 
 

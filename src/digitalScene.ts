@@ -421,12 +421,22 @@ export async function mountDigitalScene(
       reflectionMaterial: room.floorMaterial,
       reflectionExclusions: room.reflectionExclusions,
     });
-    await initialAboutChairTask;
-    await initialBrandFilmsTask;
-    await initialWeddingsEventsTask;
-    if (brandFilms) pipeline.addCleanForeground(brandFilms.root);
-    if (weddingsEvents) pipeline.addCleanForeground(weddingsEvents.root);
-    if (aboutChair) pipeline.addCleanForeground(aboutChair.root);
+
+    // Only await the initially requested room's heavy GLB so entering any
+    // destination page never stalls on another room's 37.8 MB asset.
+    if (initialRoom === 'brand-films') await initialBrandFilmsTask;
+    else if (initialRoom === 'weddings-events') await initialWeddingsEventsTask;
+    else if (initialRoom === 'about') await initialAboutChairTask;
+
+    void initialAboutChairTask.then(handle => {
+      if (handle && !disposed) pipeline?.addCleanForeground(handle.root);
+    });
+    void initialBrandFilmsTask.then(handle => {
+      if (handle && !disposed) pipeline?.addCleanForeground(handle.root);
+    });
+    void initialWeddingsEventsTask.then(handle => {
+      if (handle && !disposed) pipeline?.addCleanForeground(handle.root);
+    });
 
     signal.addEventListener('abort', onAbort, { once: true });
     document.addEventListener('visibilitychange', onVisibilityChange);

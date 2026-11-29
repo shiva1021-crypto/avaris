@@ -171,9 +171,16 @@ function roomFromPath(pathname: string): StudioRoomId | null {
   return ROOM_ORDER.find(room => ROOM_META[room].path === normalized) ?? null;
 }
 
-export default function DigitalMarketingPage({ initialRoom = 'marketing', navigate }: {
+export default function DigitalMarketingPage({
+  initialRoom = 'marketing',
+  navigate,
+  suppressArrivalVeil = false,
+  onSceneReady,
+}: {
   initialRoom?: StudioRoomId;
   navigate: (href: string) => void;
+  suppressArrivalVeil?: boolean;
+  onSceneReady?: () => void;
 }) {
   const page = useRef<HTMLElement>(null);
   const host = useRef<HTMLDivElement>(null);
@@ -183,12 +190,16 @@ export default function DigitalMarketingPage({ initialRoom = 'marketing', naviga
   const sceneController = useRef<DigitalSceneController | null>(null);
   const activeRoom = useRef<StudioRoomId>(initialRoom);
   const turnTimer = useRef<number | undefined>(undefined);
+  const onSceneReadyRef = useRef(onSceneReady);
+  onSceneReadyRef.current = onSceneReady;
+  const reportedSceneReady = useRef(false);
 
   const [room, setRoom] = useState<StudioRoomId>(initialRoom);
   const [settledRoom, setSettledRoom] = useState<StudioRoomId>(initialRoom);
   const [turning, setTurning] = useState(false);
   const [turnDirection, setTurnDirection] = useState<TurnDirection>('right');
   const [arriving, setArriving] = useState(() => {
+    if (suppressArrivalVeil) return false;
     try { return sessionStorage.getItem('avaris-lens-transition') === '1'; }
     catch { return false; }
   });
@@ -361,10 +372,26 @@ export default function DigitalMarketingPage({ initialRoom = 'marketing', naviga
   }, []);
 
   useEffect(() => {
+    if (status === 'loading' || reportedSceneReady.current) return;
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (reportedSceneReady.current) return;
+        reportedSceneReady.current = true;
+        onSceneReadyRef.current?.();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(firstFrame);
+      if (secondFrame) cancelAnimationFrame(secondFrame);
+    };
+  }, [status]);
+
+  useEffect(() => {
     // Keep the lens blackout in place until the destination scene has mounted
     // and produced its first frame. This prevents a static fallback from being
     // exposed before the live globe begins updating.
-    if (!arriving || !arrival.current || status === 'loading') return;
+    if (suppressArrivalVeil || !arriving || !arrival.current || status === 'loading') return;
     try { sessionStorage.removeItem('avaris-lens-transition'); } catch { /* Storage may be unavailable. */ }
     const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
     let fade: gsap.core.Tween | undefined;
@@ -552,6 +579,6 @@ export default function DigitalMarketingPage({ initialRoom = 'marketing', naviga
     </dialog>
 
     <p className="digital-sr-only" role="status" aria-live="polite">{statusText}</p>
-    {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
+    {arriving && !suppressArrivalVeil && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
   </main>;
 }

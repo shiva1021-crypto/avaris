@@ -190,7 +190,7 @@ export async function mountHomeLensScene(
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    alpha: false,
+    alpha: true,
     antialias: true,
     powerPreference: 'high-performance',
   });
@@ -201,7 +201,7 @@ export async function mountHomeLensScene(
   const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x121212);
+  scene.background = null;
 
   // Reflections are used only by the model materials. The environment itself
   // is never drawn, keeping the homepage background clean #121212 studio dark.
@@ -499,10 +499,9 @@ export async function mountHomeLensScene(
     color: 0x141414,
     metalness: 0,
     roughness: 0.08,
-    transmission: 0.62,
+    transmission: 0,
     transparent: true,
-    opacity: 0.05,
-    thickness: 0.09,
+    opacity: 0.06,
     ior: 1.48,
     clearcoat: 1,
     clearcoatRoughness: 0.06,
@@ -778,7 +777,7 @@ export async function mountHomeLensScene(
   const cameraZoomPos = new THREE.Vector3(
     lensHolder.position.x,
     lensHolder.position.y,
-    lensHolder.position.z + previewZ * baseLensScale + 1.15,
+    lensHolder.position.z + previewZ * baseLensScale + (camera.fov > 46 ? 0.54 : 0.44),
   );
   const cameraZoomLook = new THREE.Vector3(
     lensHolder.position.x,
@@ -945,14 +944,7 @@ export async function mountHomeLensScene(
 
     const previewEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 9);
     previewOpacity += (previewOpacityTarget - previewOpacity) * previewEase;
-    previewMaterial.uniforms.previewOpacity.value = previewOpacity;
     previewMaterial.uniforms.previewTime.value = now / 1000;
-
-    if (previewOpacity > 0.004 && livePortal?.isReady()) {
-      livePortal.setRoom(displayedPreview);
-      livePortal.updateAndRender(delta, now / 1000);
-      previewMaterial.uniforms.previewMap.value = livePortal.texture;
-    }
 
     if (revealActive && revealProgress < 1) {
       revealProgress = Math.min(1, revealProgress + delta / 0.85);
@@ -961,12 +953,16 @@ export async function mountHomeLensScene(
       renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * easedReveal;
     }
 
+    let handoff = 0;
     if (isTransitioning) {
       if (transitionDelayRemaining > 0) {
         transitionDelayRemaining = Math.max(0, transitionDelayRemaining - delta);
       } else {
-        const zoomDuration = prefersReducedMotion ? 0.18 : 0.96;
-        transitionProgress = Math.min(1, transitionProgress + delta / zoomDuration);
+        const zoomDuration = prefersReducedMotion ? 0.16 : 0.92;
+        const nextProgress = Math.min(1, transitionProgress + delta / zoomDuration);
+        // Never crossfade onto the live destination before its first WebGL frame is painted.
+        transitionProgress = transitionPreloadReady ? nextProgress : Math.min(0.62, nextProgress);
+
         // power3.inOut curve matching the smooth optical push-in
         const t = transitionProgress;
         const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -975,21 +971,33 @@ export async function mountHomeLensScene(
         currentLookAt.lerpVectors(cameraRestLook, cameraZoomLook, eased);
         camera.lookAt(currentLookAt);
 
-        previewMaterial.uniforms.detailZoom.value = eased;
-        previewMaterial.uniforms.previewZoom.value = 1 + 0.26 * eased;
-        previewMaterial.uniforms.exposure.value = 1.52 + 0.12 * eased;
-        glassMaterial.opacity = 0.05 * Math.max(0, 1 - eased * 1.6);
-        highlightMaterial.opacity = 0.12 * Math.max(0, 1 - eased * 1.65);
+        const detailMix = Math.min(1, eased / 0.62);
+        previewMaterial.uniforms.detailZoom.value = detailMix;
+        previewMaterial.uniforms.previewZoom.value = 1 + 0.18 * eased;
+        previewMaterial.uniforms.exposure.value = 1.52 + 0.08 * eased;
+        glassMaterial.opacity = 0.06 * Math.max(0, 1 - eased * 1.8);
+        highlightMaterial.opacity = 0.12 * Math.max(0, 1 - eased * 1.8);
 
-        const veilMix = transitionProgress > 0.76
-          ? Math.min(1, (transitionProgress - 0.76) / 0.24)
-          : 0;
-        host.parentElement?.style.setProperty('--lens-veil-opacity', String(veilMix * veilMix));
+        if (transitionPreloadReady && transitionProgress > 0.56) {
+          const handoffLinear = Math.min(1, (transitionProgress - 0.56) / 0.44);
+          handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
+          renderer.setClearColor(0x121212, 1 - handoff);
+          canvas.style.opacity = String(Math.max(0, 1 - Math.pow(handoff, 1.35)));
+        }
 
         if (transitionProgress >= 1 && transitionPreloadReady) {
           finishTransition();
         }
       }
+    }
+
+    const activePreviewOpacity = previewOpacity * (1 - handoff);
+    previewMaterial.uniforms.previewOpacity.value = activePreviewOpacity;
+
+    if (activePreviewOpacity > 0.004 && handoff < 0.75 && livePortal?.isReady()) {
+      livePortal.setRoom(displayedPreview);
+      livePortal.updateAndRender(delta, now / 1000, isTransitioning);
+      previewMaterial.uniforms.previewMap.value = livePortal.texture;
     }
 
     renderer.render(scene, camera);
