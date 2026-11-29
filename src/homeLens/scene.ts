@@ -151,19 +151,20 @@ export async function mountHomeLensScene(
   const renderer = new THREE.WebGLRenderer({
     canvas,
     alpha: false,
-    antialias: !mobile,
+    antialias: true,
     powerPreference: 'high-performance',
   });
-  renderer.setClearColor(0x000000, 1);
+  renderer.setClearColor(0x121212, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
+  const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x000000);
+  scene.background = new THREE.Color(0x121212);
 
   // Reflections are used only by the model materials. The environment itself
-  // is never drawn, keeping the visible homepage a true black void.
+  // is never drawn, keeping the homepage background clean #121212 studio dark.
   const environment = new RoomEnvironment();
   const pmrem = new THREE.PMREMGenerator(renderer);
   const environmentTarget = pmrem.fromScene(environment, 0.04);
@@ -202,6 +203,10 @@ export async function mountHomeLensScene(
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.wrapS = THREE.ClampToEdgeWrapping;
       texture.wrapT = THREE.ClampToEdgeWrapping;
+      texture.minFilter = THREE.LinearMipmapLinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      texture.generateMipmaps = true;
+      texture.anisotropy = maxAnisotropy;
       texture.needsUpdate = true;
       return [id, texture];
     }),
@@ -249,6 +254,13 @@ export async function mountHomeLensScene(
 
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
     meshMaterials.forEach(material => {
+      Object.values(material).forEach(value => {
+        if (value instanceof THREE.Texture) {
+          value.anisotropy = Math.max(value.anisotropy, maxAnisotropy);
+          value.needsUpdate = true;
+        }
+      });
+
       if (material instanceof THREE.MeshStandardMaterial) {
         material.envMapIntensity = 0.9;
 
@@ -757,7 +769,7 @@ export async function mountHomeLensScene(
     camera.fov = narrow ? homeLensConfig.camera.mobileFov : homeLensConfig.camera.desktopFov;
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, narrow ? 1.35 : 1.7));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height, false);
     renderer.render(scene, camera);
   }
