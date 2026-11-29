@@ -1,7 +1,7 @@
 import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
 import { digitalSceneConfig } from '../digitalScene/config';
 
-export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Graphite_Final.glb';
+export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Final.glb';
 
 export const HOME_LENS_PREVIEW_SOURCES = {
   'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
@@ -45,7 +45,7 @@ const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
 ];
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
-  [HOME_LENS_MODEL_URL]: 18_354_408,
+  [HOME_LENS_MODEL_URL]: 18_395_960,
   [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 1_941_000,
   [HOME_LENS_PREVIEW_SOURCES['shop-brand-films']]: 113_000,
   [HOME_LENS_PREVIEW_SOURCES['weddings-events']]: 58_000,
@@ -230,7 +230,10 @@ async function fetchBinaryWithProgress(
 export function warmBackgroundStudioAssets() {
   if (backgroundWarmStarted) return;
   backgroundWarmStarted = true;
-  STAGE2_BACKGROUND_URLS.forEach(url => preloadCachedBinary(url));
+  // Defer heavy destination warm-up until the homepage hero animation stabilizes.
+  window.setTimeout(() => {
+    STAGE2_BACKGROUND_URLS.forEach(url => preloadCachedBinary(url));
+  }, 4500);
 }
 
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {

@@ -14,8 +14,18 @@ export interface GlobeHandle {
   ringCount: number;
   update(delta: number, spotlight?: THREE.SpotLight): void;
   setMotionEnabled(enabled: boolean): void;
+  captureSyncState(): void;
   dispose(): void;
 }
+
+interface GlobeSyncSnapshot {
+  elapsed: number;
+  surfaceRotationY: number;
+  ringRotations: number[];
+  capturedAt: number;
+}
+
+let pendingGlobeSync: GlobeSyncSnapshot | null = null;
 
 interface Ring {
   pivot: THREE.Group;
@@ -375,6 +385,21 @@ export async function loadGlobe(
   let motionEnabled = true;
   let elapsed = 0;
 
+  if (pendingGlobeSync && performance.now() - pendingGlobeSync.capturedAt < 8000) {
+    elapsed = pendingGlobeSync.elapsed;
+    rotatingSurface.rotation.y = pendingGlobeSync.surfaceRotationY;
+    globeMaterial.uniforms.uTime.value = elapsed;
+    networkMaterial.uniforms.uTime.value = elapsed;
+    rings.forEach((ring, index) => {
+      ring.time = elapsed;
+      ring.material.uniforms.uTime.value = elapsed;
+      if (pendingGlobeSync?.ringRotations[index] !== undefined) {
+        ring.pivot.rotation.y = pendingGlobeSync.ringRotations[index];
+      }
+    });
+    pendingGlobeSync = null;
+  }
+
   return {
     root,
     landParticleCount,
@@ -403,6 +428,15 @@ export async function loadGlobe(
     setMotionEnabled(enabled) {
       if (disposed) return;
       motionEnabled = enabled;
+    },
+    captureSyncState() {
+      if (disposed) return;
+      pendingGlobeSync = {
+        elapsed,
+        surfaceRotationY: rotatingSurface.rotation.y,
+        ringRotations: rings.map(ring => ring.pivot.rotation.y),
+        capturedAt: performance.now(),
+      };
     },
     dispose() {
       if (disposed) return;

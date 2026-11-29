@@ -84,17 +84,15 @@ function StudioApp({
     return preloadDestinationStudio();
   }, [onPrepareRouteTransition]);
 
+  const startExploreMode = useCallback(() => {
+    void preloadDestinationStudio();
+  }, []);
+
   useEffect(() => {
     if (!isServicesPage) {
       void preloadHomeLensAssets().catch(() => {});
     }
   }, [isServicesPage]);
-
-  useEffect(() => {
-    if (!isServicesPage && loaded) {
-      void preloadDestinationStudio();
-    }
-  }, [isServicesPage, loaded]);
 
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
@@ -137,8 +135,16 @@ function StudioApp({
       {currentPage.details && <p>{currentPage.details}</p>}
       {currentPage.path !== '/contact/' && <a href="/contact/">Contact us ↗</a>}
     </section> : <>
-    <HomeLensDial onReady={ready} onError={fail} onNavigate={navigate} onTransitionStart={startLensTransition} deferReveal={deferLensReveal} revealed={!playingIntro || introRevealing} />
-    {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
+      <HomeLensDial
+        onReady={ready}
+        onError={fail}
+        onNavigate={navigate}
+        onExploreStart={startExploreMode}
+        onTransitionStart={startLensTransition}
+        deferReveal={deferLensReveal}
+        revealed={!playingIntro || introRevealing}
+      />
+      {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
     {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
     <dialog ref={menu} className="chapter-dialog site-menu" aria-label="Site menu" onClick={event => { if (event.target === event.currentTarget) menu.current?.close(); }}>

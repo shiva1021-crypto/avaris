@@ -6,14 +6,17 @@ import './homeLens/home-lens.css';
 interface HomeLensSceneHandle {
   dispose(): void;
   reveal(): void;
+  explore(): void;
   setHoveredId(id: PreviewId | null): void;
   selectSegment(id: PreviewId): void;
+  enterSegment(id?: PreviewId): void;
 }
 
 export default function HomeLensDial({
   onReady,
   onError,
   onNavigate,
+  onExploreStart,
   onTransitionStart,
   deferReveal = false,
   revealed = true,
@@ -21,6 +24,7 @@ export default function HomeLensDial({
   onReady(): void;
   onError(): void;
   onNavigate?(path: string): void;
+  onExploreStart?(): void;
   onTransitionStart?(path: string): Promise<void> | void;
   deferReveal?: boolean;
   revealed?: boolean;
@@ -29,13 +33,16 @@ export default function HomeLensDial({
   const sceneRef = useRef<HomeLensSceneHandle | undefined>(undefined);
   const revealedRef = useRef(revealed);
   const onNavigateRef = useRef(onNavigate);
+  const onExploreStartRef = useRef(onExploreStart);
   const onTransitionStartRef = useRef(onTransitionStart);
-  const [activeId, setActiveId] = useState<PreviewId | null>(null);
-  const [mobileIndex, setMobileIndex] = useState(0);
+
+  const [exploring, setExploring] = useState(false);
+  const [activeId, setActiveId] = useState<PreviewId>('business-marketing');
   const [transitioning, setTransitioning] = useState(false);
 
   revealedRef.current = revealed;
   onNavigateRef.current = onNavigate;
+  onExploreStartRef.current = onExploreStart;
   onTransitionStartRef.current = onTransitionStart;
 
   useEffect(() => {
@@ -53,16 +60,16 @@ export default function HomeLensDial({
         module.mountHomeLensScene(host.current!, controller.signal, {
           deferReveal,
           onNavigate: path => onNavigateRef.current?.(path),
+          onExploreStart: () => {
+            setExploring(true);
+            onExploreStartRef.current?.();
+          },
+          onActiveChange: id => {
+            if (id) setActiveId(id);
+          },
           onTransitionStart: path => {
             setTransitioning(true);
             return onTransitionStartRef.current?.(path);
-          },
-          onActiveChange: id => {
-            setActiveId(id);
-            if (id) {
-              const found = homeLensSegments.findIndex(segment => segment.id === id);
-              if (found >= 0) setMobileIndex(found);
-            }
           },
         }),
       )
@@ -88,89 +95,97 @@ export default function HomeLensDial({
     };
   }, [deferReveal, onError, onReady]);
 
-  const currentMobileSegment = homeLensSegments[mobileIndex] ?? homeLensSegments[0];
+  const activeSegment = homeLensSegments.find(segment => segment.id === activeId) ?? homeLensSegments[0];
 
-  const stepMobileSegment = (direction: -1 | 1) => {
+  const handleSegmentClick = (id: PreviewId) => {
     if (transitioning) return;
-    const nextIndex = (mobileIndex + direction + homeLensSegments.length) % homeLensSegments.length;
-    setMobileIndex(nextIndex);
-    const nextSegment = homeLensSegments[nextIndex];
-    setActiveId(nextSegment.id);
-    sceneRef.current?.setHoveredId(nextSegment.id);
+    if (id === activeId && exploring) {
+      sceneRef.current?.enterSegment(id);
+    } else {
+      setActiveId(id);
+      sceneRef.current?.selectSegment(id);
+    }
   };
 
   return (
     <section
-      className={`home-lens-hero ${transitioning ? 'is-transitioning' : ''}`}
-      aria-label="MYBI Digital perspective selector"
+      className={`home-lens-hero ${exploring ? 'is-exploring' : ''} ${transitioning ? 'is-transitioning' : ''}`}
+      aria-label="MYBI Digital creative studio"
     >
+      <div className="home-environment" aria-hidden="true" />
+
       <div
         ref={host}
         className="home-lens-canvas-host"
         role="img"
-        aria-label="A four-part camera lens navigation dial in the MYBI Digital studio."
+        aria-label="Animated MYBI cinema lens hovering above a reflective dark studio floor."
       />
 
-      <nav
-        className="home-lens-desktop-nav"
-        aria-label="Studio destinations"
-        onMouseLeave={() => !transitioning && sceneRef.current?.setHoveredId(null)}
+      <aside className="home-hero-left" aria-hidden={exploring}>
+        <p className="home-hero-kicker">01 · CREATIVE STUDIO</p>
+        <h1 className="home-hero-title">
+          Every frame built to <em>move attention.</em>
+        </h1>
+      </aside>
+
+      <aside className="home-hero-right" aria-hidden={exploring}>
+        <p className="home-hero-kicker">FILM · WEB · GROWTH</p>
+        <p className="home-hero-copy">
+          Cinema-grade brand films, bespoke websites and ongoing digital marketing—united inside one studio.
+        </p>
+        <span className="home-hero-rule" aria-hidden="true" />
+      </aside>
+
+      <button
+        type="button"
+        className="home-hero-explore"
+        disabled={exploring || transitioning}
+        tabIndex={exploring ? -1 : 0}
+        onClick={() => sceneRef.current?.explore()}
       >
-        {homeLensSegments.map((segment, index) => {
-          const isActive = activeId === segment.id;
-          return (
-            <button
-              key={segment.id}
-              type="button"
-              disabled={transitioning}
-              className={`home-lens-nav-link ${isActive ? 'is-active' : ''}`}
-              onMouseEnter={() => !transitioning && sceneRef.current?.setHoveredId(segment.id)}
-              onFocus={() => !transitioning && sceneRef.current?.setHoveredId(segment.id)}
-              onBlur={() => !transitioning && sceneRef.current?.setHoveredId(null)}
-              onClick={() => sceneRef.current?.selectSegment(segment.id)}
-            >
-              <span className="home-lens-nav-index">{`0${index + 1}`}</span>
-              <span className="home-lens-nav-label">{segment.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+        <span className="home-explore-dot" aria-hidden="true" />
+        <span>Explore</span>
+        <span className="home-explore-arrow" aria-hidden="true">↗</span>
+      </button>
 
-      <div className="home-lens-mobile-bar" role="region" aria-label="Destination selector">
-        <button
-          type="button"
-          className="home-lens-mobile-arrow"
-          aria-label="Previous destination"
-          disabled={transitioning}
-          onClick={() => stepMobileSegment(-1)}
-        >
-          ←
-        </button>
-
-        <button
-          type="button"
-          disabled={transitioning}
-          className={`home-lens-mobile-pill ${activeId === currentMobileSegment.id ? 'is-active' : ''}`}
-          onClick={() => sceneRef.current?.selectSegment(currentMobileSegment.id)}
-        >
-          <span className="home-lens-mobile-index">{`0${mobileIndex + 1} / 0${homeLensSegments.length}`}</span>
-          <span className="home-lens-mobile-label">
-            {currentMobileSegment.label} <span aria-hidden="true">↗</span>
-          </span>
-        </button>
+      <div
+        className="home-holo-dock"
+        role="toolbar"
+        aria-label="Studio destinations"
+        aria-hidden={!exploring}
+      >
+        <div className="home-holo-pills">
+          {homeLensSegments.map((segment, index) => {
+            const isActive = activeId === segment.id;
+            return (
+              <button
+                key={segment.id}
+                type="button"
+                disabled={!exploring || transitioning}
+                tabIndex={exploring ? 0 : -1}
+                aria-pressed={isActive}
+                className={`home-holo-pill ${isActive ? 'is-active' : ''}`}
+                onClick={() => handleSegmentClick(segment.id)}
+              >
+                <span className="home-holo-index">{`0${index + 1}`}</span>
+                <span className="home-holo-label">{segment.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
         <button
           type="button"
-          className="home-lens-mobile-arrow"
-          aria-label="Next destination"
-          disabled={transitioning}
-          onClick={() => stepMobileSegment(1)}
+          className="home-holo-enter"
+          disabled={!exploring || transitioning}
+          tabIndex={exploring ? 0 : -1}
+          aria-label={`Enter ${activeSegment.label}`}
+          onClick={() => sceneRef.current?.enterSegment(activeSegment.id)}
         >
-          →
+          <span>Enter</span>
+          <span aria-hidden="true">↗</span>
         </button>
       </div>
-
-      <div className="home-lens-transition-veil" aria-hidden="true" />
     </section>
   );
 }

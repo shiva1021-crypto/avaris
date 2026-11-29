@@ -3,10 +3,12 @@ export const homeLensConfig = {
   composition: {
     desktopX: 0,
     mobileX: 0,
-    y: 1.78,
+    desktopY: 1.72,
+    mobileY: 1.56,
+    y: 1.72,
     z: -1.8,
-    desktopScale: 3.62,
-    mobileScale: 3.02,
+    desktopScale: 2.38,
+    mobileScale: 2.02,
   },
   dial: {
     outerRadius: 3.08,

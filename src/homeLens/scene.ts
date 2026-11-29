@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { digitalSceneConfig } from '../digitalScene/config';
 import {
   decodeBlobToImage,
   HOME_LENS_PREVIEW_SOURCES,
@@ -10,12 +11,17 @@ import {
   type PreviewId,
 } from './assets';
 import { homeLensConfig } from './config';
+import type { HologramProjector } from './hologramProjector';
 import { createLiveStudioPortal, type LiveStudioPortal } from './livePortal';
 
-const ENABLE_LENS_INTERACTION = true;
-const HOVER_INTENT_MS = 180;
-const BUTTON_PRESS_DEPTH = 0.012;
-const BASE_EXPOSURE = 1.28;
+const CYCLE_ORDER: readonly PreviewId[] = [
+  'business-marketing',
+  'shop-brand-films',
+  'weddings-events',
+  'our-work',
+];
+
+const BASE_EXPOSURE = 1.24;
 
 const navNodeIds: Record<string, PreviewId> = {
   Nav_Business: 'business-marketing',
@@ -24,99 +30,12 @@ const navNodeIds: Record<string, PreviewId> = {
   Nav_Work: 'our-work',
 };
 
-const segmentSpecs: ReadonlyArray<{
-  id: PreviewId;
-  lines: string[];
-  centerAngle: number;
-  path: string;
-}> = [
-  { id: 'business-marketing', lines: ['BUSINESS', 'MARKETING'], centerAngle: (135 * Math.PI) / 180, path: '/services/' },
-  { id: 'shop-brand-films', lines: ['SHOP &', 'BRAND FILMS'], centerAngle: (45 * Math.PI) / 180, path: '/brand-films/' },
-  { id: 'weddings-events', lines: ['WEDDINGS', '& EVENTS'], centerAngle: (-45 * Math.PI) / 180, path: '/weddings-events/' },
-  { id: 'our-work', lines: ['OUR WORK'], centerAngle: (-135 * Math.PI) / 180, path: '/work/' },
-];
-
-const segmentPaths = Object.fromEntries(
-  segmentSpecs.map(spec => [spec.id, spec.path]),
-) as Record<PreviewId, string>;
-
-interface NavButtonState {
-  id: PreviewId;
-  mesh: THREE.Mesh;
-  baseZ: number;
-  press: number;
-  labelMaterial?: THREE.MeshBasicMaterial;
-  accentMaterial?: THREE.MeshBasicMaterial;
-}
-
-function createQuadrantLabelTexture(
-  lines: string[],
-  angle: number,
-  labelRadius: number,
-  outerRadius: number,
-  maxAnisotropy: number,
-) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1024;
-  canvas.height = 1024;
-  const context = canvas.getContext('2d');
-
-  if (!context) throw new Error('Unable to create the lens navigation texture');
-
-  context.clearRect(0, 0, canvas.width, canvas.height);
-  context.textAlign = 'center';
-  context.textBaseline = 'middle';
-  context.fillStyle = '#e5e4e2';
-  const fontSize = lines.length > 1 ? 29 : 34;
-  context.font = `600 ${fontSize}px "Host Grotesk", "DM Sans", Arial, sans-serif`;
-  context.shadowColor = 'rgba(0, 0, 0, 0.9)';
-  context.shadowBlur = 7;
-
-  const center = canvas.width / 2;
-  const baseRadius = (labelRadius / outerRadius) * center;
-  const lineStep = 36;
-  const letterSpacing = 2.0;
-  const isBottomHalf = Math.sin(angle) < 0;
-
-  lines.forEach((line, lineIndex) => {
-    const chars = line.split('');
-    const charWidths = chars.map(char => context.measureText(char).width + letterSpacing);
-    const totalWidth = Math.max(0, charWidths.reduce((sum, width) => sum + width, 0) - letterSpacing);
-    // Keep line 0 visually above line 1 on both top and bottom halves of the bezel.
-    const radialOffset = isBottomHalf
-      ? (lineIndex - (lines.length - 1) / 2) * lineStep
-      : ((lines.length - 1) / 2 - lineIndex) * lineStep;
-    const radius = Math.max(baseRadius + radialOffset, 1);
-    let cursor = 0;
-
-    chars.forEach((char, charIndex) => {
-      const charAdvance = charWidths[charIndex];
-      const charCenterOffset = cursor + (charAdvance - letterSpacing) / 2;
-      cursor += charAdvance;
-
-      const arcOffset = (charCenterOffset - totalWidth / 2) / radius;
-      const theta = isBottomHalf ? angle + arcOffset : angle - arcOffset;
-
-      context.save();
-      context.translate(
-        center + Math.cos(theta) * radius,
-        center - Math.sin(theta) * radius,
-      );
-      context.rotate(isBottomHalf ? -Math.PI / 2 - theta : Math.PI / 2 - theta);
-      context.fillText(char, 0, 0);
-      context.restore();
-    });
-  });
-
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = true;
-  texture.anisotropy = maxAnisotropy;
-  texture.needsUpdate = true;
-  return texture;
-}
+const segmentPaths: Record<PreviewId, string> = {
+  'business-marketing': '/services/',
+  'shop-brand-films': '/brand-films/',
+  'weddings-events': '/weddings-events/',
+  'our-work': '/work/',
+};
 
 function abortError() {
   return new DOMException('Homepage lens mount aborted', 'AbortError');
@@ -168,6 +87,7 @@ export interface HomeLensMountOptions {
   deferReveal?: boolean;
   onNavigate?: (path: string) => void;
   onActiveChange?: (id: PreviewId | null) => void;
+  onExploreStart?: () => void;
   onTransitionStart?: (path: string) => Promise<void> | void;
 }
 
@@ -179,6 +99,7 @@ export async function mountHomeLensScene(
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches;
+  const finePointer = matchMedia('(pointer: fine)').matches;
   const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const shouldReveal = !(options.deferReveal && !prefersReducedMotion);
   let disposed = false;
@@ -194,33 +115,35 @@ export async function mountHomeLensScene(
     antialias: true,
     powerPreference: 'high-performance',
   });
-  renderer.setClearColor(0x121212, 1);
+  renderer.setClearColor(0x040507, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
-  const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
+  renderer.shadowMap.enabled = false;
+  const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
 
   const scene = new THREE.Scene();
   scene.background = null;
 
-  // Reflections are used only by the model materials. The environment itself
-  // is never drawn, keeping the homepage background clean #121212 studio dark.
   const environment = new RoomEnvironment();
   const pmrem = new THREE.PMREMGenerator(renderer);
   const environmentTarget = pmrem.fromScene(environment, 0.04);
   environment.dispose();
   pmrem.dispose();
   scene.environment = environmentTarget.texture;
-  scene.environmentIntensity = 0.72;
+  scene.environmentIntensity = 0.58;
 
+  const marketingCamera = digitalSceneConfig.rooms.marketing;
   const camera = new THREE.PerspectiveCamera(
-    mobile ? homeLensConfig.camera.mobileFov : homeLensConfig.camera.desktopFov,
+    mobile ? 50 : 40,
     1,
     homeLensConfig.camera.near,
     homeLensConfig.camera.far,
   );
-  camera.position.set(0, 1.22, 7.08);
-  camera.lookAt(0, 1.62, 0);
+  const heroCamPos = new THREE.Vector3(0, 1.38, mobile ? 7.6 : 6.9);
+  const heroCamLook = new THREE.Vector3(0, 1.52, -1.1);
+  camera.position.copy(heroCamPos);
+  camera.lookAt(heroCamLook);
 
   const loader = new GLTFLoader();
   const previewIds = Object.keys(HOME_LENS_PREVIEW_SOURCES) as PreviewId[];
@@ -261,35 +184,17 @@ export async function mountHomeLensScene(
   }
 
   const model = gltf.scene;
-  model.name = 'MYBICinemaLensFinalGLB';
-  const irisBlades: THREE.Mesh[] = [];
-  const navButtons = new Map<PreviewId, NavButtonState>();
-
-  // Centre the Blender export inside a neutral holder so future interaction
-  // can move the lens without changing its original mesh transforms.
-  const sourceModelBounds = new THREE.Box3().setFromObject(model);
-  const modelCentre = sourceModelBounds.getCenter(new THREE.Vector3());
-  model.position.sub(modelCentre);
+  const navTargets: THREE.Mesh[] = [];
+  let irisBackZ = Number.POSITIVE_INFINITY;
 
   model.traverse(object => {
     if (!(object instanceof THREE.Mesh)) return;
-    object.frustumCulled = true;
-    object.castShadow = false;
-    object.receiveShadow = false;
-
-    if (object.name.startsWith('Iris_Blade_')) {
-      irisBlades.push(object);
-      // Each exported blade owns one Aperture_Close morph target. Weight 0 is
-      // the authored, fully open state and must not obstruct the optical seat.
-      if (object.morphTargetInfluences) object.morphTargetInfluences[0] = 0;
-      // Hide only while the preview stack is assembled. This verifies that no
-      // procedural aperture geometry is involved in rendering the preview.
-      object.visible = false;
+    if (!object.name.startsWith('Iris_Blade_')) {
+      object.updateMatrix();
+      object.matrixAutoUpdate = false;
     }
-    const navId = navNodeIds[object.name];
-    if (navId) {
-      object.visible = true;
-      navButtons.set(navId, { id: navId, mesh: object, baseZ: object.position.z, press: 0 });
+    if (navNodeIds[object.name]) {
+      navTargets.push(object);
     }
 
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
@@ -302,17 +207,15 @@ export async function mountHomeLensScene(
       });
 
       if (material instanceof THREE.MeshStandardMaterial) {
-        material.envMapIntensity = 0.9;
-
+        material.envMapIntensity = 0.85;
         if (object.name.startsWith('Iris_Blade_')) {
-          material.color.set(0x161a20);
+          material.color.set(0x16181c);
           material.metalness = 0.62;
-          material.roughness = 0.46;
-          material.emissive.set(0x07090d);
-          material.emissiveIntensity = 0.32;
+          material.roughness = 0.44;
+          material.emissive.set(0x060709);
+          material.emissiveIntensity = 0.16;
           material.side = THREE.DoubleSide;
         }
-
         material.needsUpdate = true;
       }
     });
@@ -325,7 +228,6 @@ export async function mountHomeLensScene(
   const closeClip = normalizedClips.get('Lens_Close');
   if (!openClip || !closeClip) {
     disposeModel(model);
-    Object.values(previewTextures).forEach(texture => texture.dispose());
     environmentTarget.dispose();
     renderer.dispose();
     canvas.remove();
@@ -333,6 +235,7 @@ export async function mountHomeLensScene(
   }
 
   const mixer = new THREE.AnimationMixer(model);
+  const openDuration = openClip.duration;
   const openAction = mixer.clipAction(openClip);
   const closeAction = mixer.clipAction(closeClip);
   openAction.setLoop(THREE.LoopOnce, 1);
@@ -340,100 +243,53 @@ export async function mountHomeLensScene(
   closeAction.setLoop(THREE.LoopOnce, 1);
   closeAction.clampWhenFinished = true;
 
-  // Apply the final authored frame of Lens_Close immediately. The closed pose
-  // uses the Aperture_Shut morph target rather than rotating blade objects.
-  closeAction.reset();
-  closeAction.play();
-  closeAction.time = closeClip.duration;
-  closeAction.paused = true;
+  openAction.reset();
+  openAction.enabled = true;
+  openAction.setEffectiveWeight(1);
+  openAction.play();
+  openAction.paused = true;
+  openAction.time = 0;
   mixer.update(0);
-  irisBlades.forEach(blade => {
-    if (!blade.morphTargetInfluences) return;
-    blade.morphTargetInfluences[0] = 0;
-    blade.morphTargetInfluences[1] = 1;
-  });
+
+  const baseScale = mobile ? 1.72 : 2.02;
+  const baseLensY = mobile ? 1.56 : 1.58;
+  const baseLensZ = -1.1;
+  const downScale = mobile ? 0.72 : 0.80;
 
   const lensHolder = new THREE.Group();
-  lensHolder.name = 'MYBIInteractiveLensHolder';
+  lensHolder.name = 'MYBIHeroCameraLens';
   lensHolder.add(model);
-  lensHolder.position.set(
-    mobile ? homeLensConfig.composition.mobileX : homeLensConfig.composition.desktopX,
-    homeLensConfig.composition.y,
-    homeLensConfig.composition.z,
-  );
-  const baseLensScale = mobile ? homeLensConfig.composition.mobileScale : homeLensConfig.composition.desktopScale;
-  lensHolder.scale.setScalar(baseLensScale);
-  // Step 1 deliberately uses a perfectly straight front-facing orientation.
-  lensHolder.rotation.set(0, 0, 0);
-  scene.add(lensHolder);
 
+  // Measure iris back Z & optical seat radius at unit scale before transforming lensHolder.
   lensHolder.updateMatrixWorld(true);
-  const outerRing = model.getObjectByName('MYBI_V5_Static_Outer_Rim')
-    ?? model.getObjectByName('Outer_Focus_Ring_Precision_Knurl')
-    ?? model.getObjectByName('Outer_Focus_Ring');
-  const opticalSeat = model.getObjectByName('Glass_Seat_Trim');
-  const innerRetaining = model.getObjectByName('Inner_Retaining_Rings');
-  const outerRim = model.getObjectByName('Outer_Rim_Trim');
-  const measuredOuterSize = outerRing
-    ? new THREE.Box3().setFromObject(outerRing).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
-    : new THREE.Vector3(1.2913, 1.2913, 0.0193);
-  const measuredOpticalSize = opticalSeat
-    ? new THREE.Box3().setFromObject(opticalSeat).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
-    : new THREE.Vector3(0.707925, 0.707963, 0);
-  const measuredInnerRetainingSize = innerRetaining
-    ? new THREE.Box3().setFromObject(innerRetaining).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
-    : new THREE.Vector3(0.850, 0.850, 0);
-  const measuredOuterRimSize = outerRim
-    ? new THREE.Box3().setFromObject(outerRim).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
-    : new THREE.Vector3(1.250, 1.250, 0);
-  const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.955;
-  const navigationInnerRadius = Math.min(measuredInnerRetainingSize.x, measuredInnerRetainingSize.y) * 0.5;
-  const navigationOuterRadius = Math.min(measuredOuterRimSize.x, measuredOuterRimSize.y) * 0.5;
-  const measuredNavOuterRadius = Array.from(navButtons.values()).reduce((maxR, button) => {
-    button.mesh.geometry.computeBoundingBox();
-    const box = button.mesh.geometry.boundingBox;
-    if (!box) return maxR;
-    return Math.max(
-      maxR,
-      Math.abs(box.min.x),
-      Math.abs(box.max.x),
-      Math.abs(box.min.y),
-      Math.abs(box.max.y),
-    );
-  }, 0);
-  const buttonBezelOuterRadius = measuredNavOuterRadius > navigationInnerRadius
-    ? Math.min(measuredNavOuterRadius, navigationOuterRadius)
-    : navigationOuterRadius;
-  const navigationLabelRadius = (navigationInnerRadius + buttonBezelOuterRadius) * 0.5;
-  const normalizedModelBounds = new THREE.Box3().setFromObject(model);
-  const frontZ = (normalizedModelBounds.max.z - lensHolder.position.z) / lensHolder.scale.z;
-  const depthStep = measuredOuterSize.z > 0 ? measuredOuterSize.z * 0.12 : 0.003;
-  const bladeBackZ = irisBlades.reduce((backZ, blade) => {
-    const bounds = new THREE.Box3().setFromObject(blade);
-    const localBackZ = (bounds.min.z - lensHolder.position.z) / lensHolder.scale.z;
-    return Math.min(backZ, localBackZ);
-  }, Number.POSITIVE_INFINITY);
-  const previewZ = Number.isFinite(bladeBackZ) ? bladeBackZ - Math.max(depthStep * 0.5, 0.007) : frontZ;
-
-  Object.values(previewTextures).forEach(texture => {
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.wrapS = THREE.ClampToEdgeWrapping;
-    texture.wrapT = THREE.ClampToEdgeWrapping;
+  model.traverse(object => {
+    if (object instanceof THREE.Mesh && object.name.startsWith('Iris_Blade_')) {
+      const box = new THREE.Box3().setFromObject(object);
+      if (Number.isFinite(box.min.z)) {
+        irisBackZ = Math.min(irisBackZ, box.min.z);
+      }
+    }
   });
-  const opticalStack = new THREE.Group();
-  opticalStack.name = 'MYBIOpticalPreviewStack';
+  if (!Number.isFinite(irisBackZ)) irisBackZ = 0.032;
 
+  const opticalSeat = model.getObjectByName('Glass_Seat_Trim');
+  const measuredOpticalSize = opticalSeat
+    ? new THREE.Box3().setFromObject(opticalSeat).getSize(new THREE.Vector3())
+    : new THREE.Vector3(0.7079, 0.7079, 0);
+  const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.96;
+
+  // Convex 3D water-drop optical refraction preview dome behind the iris blades (zero white glaze).
   const domeScaleZ = 0.14;
-  const previewGeometry = new THREE.SphereGeometry(opticalRadius, 96, 48, 0, Math.PI * 2, 0, Math.PI * 0.5);
+  const previewGeometry = new THREE.SphereGeometry(opticalRadius, 64, 32, 0, Math.PI * 2, 0, Math.PI * 0.5);
   previewGeometry.rotateX(Math.PI * 0.5);
   const previewMaterial = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
+    toneMapped: true,
     uniforms: {
       previewMap: { value: previewTextures['business-marketing'] },
-      exposure: { value: 1.52 },
+      exposure: { value: 1.48 },
       previewOpacity: { value: 0 },
-      previewTime: { value: 0 },
       previewZoom: { value: 1 },
       detailZoom: { value: 0 },
       domeRadius: { value: opticalRadius },
@@ -454,7 +310,6 @@ export async function mountHomeLensScene(
       uniform sampler2D previewMap;
       uniform float exposure;
       uniform float previewOpacity;
-      uniform float previewTime;
       uniform float previewZoom;
       uniform float detailZoom;
       varying vec2 vUv;
@@ -463,63 +318,58 @@ export async function mountHomeLensScene(
       void main() {
         vec3 normal = normalize(vDomeNormal);
         float curvature = 1.0 - clamp(detailZoom, 0.0, 1.0);
-
-        // Convex water-drop optical refraction (un-warps smoothly during page zoom)
         vec3 refracted = refract(vec3(0.0, 0.0, -1.0), normal, 0.42 * curvature);
         vec2 baseUv = (vUv - 0.5) / max(previewZoom, 0.5) + 0.5;
-        vec2 refractedUv = baseUv - refracted.xy * (0.28 * curvature);
-        refractedUv = clamp(refractedUv, 0.002, 0.998);
+        vec2 refractedUv = clamp(baseUv - refracted.xy * (0.28 * curvature), 0.002, 0.998);
 
-        vec3 image = texture2D(previewMap, refractedUv).rgb;
-        image *= exposure;
-
+        vec3 image = texture2D(previewMap, refractedUv).rgb * exposure;
         float dist = length(vUv - 0.5) * 2.0;
         float edgeShade = mix(1.0, 0.58 + 0.42 * (1.0 - pow(clamp(dist, 0.0, 1.0), 2.4)), curvature);
-        vec3 finalColor = image * edgeShade;
-
-        gl_FragColor = vec4(finalColor, previewOpacity);
+        gl_FragColor = vec4(image * edgeShade, previewOpacity);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
     `,
-    toneMapped: true,
   });
   const previewDisc = new THREE.Mesh(previewGeometry, previewMaterial);
-  previewDisc.name = 'BusinessMarketingPreview';
-  // Position the convex droplet dome so its front apex sits at previewZ,
-  // physically behind every authored iris blade.
+  previewDisc.name = 'WaterDropPortalPreview';
   previewDisc.scale.set(1, 1, domeScaleZ);
-  previewDisc.position.z = previewZ - opticalRadius * domeScaleZ - 0.001;
+  previewDisc.position.z = irisBackZ - 0.004 - opticalRadius * domeScaleZ;
   previewDisc.renderOrder = 1;
-  previewDisc.visible = true;
-  opticalStack.add(previewDisc);
+  previewDisc.visible = false;
+  lensHolder.add(previewDisc);
 
-  const glassGeometry = new THREE.CircleGeometry(opticalRadius, 128);
-  const glassMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x141414,
-    metalness: 0,
-    roughness: 0.08,
-    transmission: 0,
-    transparent: true,
-    opacity: 0.06,
-    ior: 1.48,
-    clearcoat: 1,
-    clearcoatRoughness: 0.06,
-    envMapIntensity: 0.75,
-    depthWrite: false,
-  });
-  const glass = new THREE.Mesh(glassGeometry, glassMaterial);
-  glass.name = 'OpticalGlass';
-  glass.position.z = frontZ + depthStep * 2;
-  glass.renderOrder = 3;
-  glass.visible = true;
-  opticalStack.add(glass);
+  // Measure downward upward-facing lens bounds once so it rests flush on floor y = 0.
+  lensHolder.rotation.set(-Math.PI / 2, 0, 0);
+  lensHolder.scale.setScalar(downScale);
+  lensHolder.position.set(0, 0, 0);
+  lensHolder.updateMatrixWorld(true);
+  const downBounds = new THREE.Box3().setFromObject(lensHolder);
+  const downLensY = -downBounds.min.y + 0.008;
+  const downApertureTopY = Math.max(0.10, downLensY + downBounds.max.y - 0.025);
 
-  const coatingGeometry = new THREE.CircleGeometry(opticalRadius * 0.99, 128);
-  const coatingMaterial = new THREE.ShaderMaterial({
+  // Restore initial centered front-facing pose.
+  lensHolder.rotation.set(0, 0, 0);
+  lensHolder.position.set(0, baseLensY, baseLensZ);
+  lensHolder.scale.setScalar(shouldReveal ? baseScale : baseScale * 0.96);
+  lensHolder.updateMatrixWorld(true);
+  scene.add(lensHolder);
+
+  // Single-pass procedural obsidian studio floor shader (zero double-render lag).
+  const floorGroup = new THREE.Group();
+  floorGroup.name = 'MYBIHeroStudioFloor';
+
+  const floorGeo = new THREE.PlaneGeometry(16, 12);
+  const floorMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
-    blending: THREE.AdditiveBlending,
+    toneMapped: false,
+    uniforms: {
+      uSheenColor: { value: new THREE.Color(0x2d3035) },
+      uRingColor: { value: new THREE.Color(0xe5e4e2) },
+      uOpacity: { value: 1 },
+      uBeamStrength: { value: 0 },
+    },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
       void main() {
@@ -528,277 +378,147 @@ export async function mountHomeLensScene(
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform vec3 uSheenColor;
+      uniform vec3 uRingColor;
+      uniform float uOpacity;
+      uniform float uBeamStrength;
       varying vec2 vUv;
       void main() {
-        vec2 p = vUv - 0.5;
-        float edge = smoothstep(0.18, 0.72, length(p) * 2.0);
-        float leftSweep = smoothstep(0.58, 0.02, vUv.x) * smoothstep(0.02, 0.50, vUv.y);
-        float rightSweep = smoothstep(0.42, 0.98, vUv.x) * smoothstep(0.95, 0.34, vUv.y);
-        vec3 silverLeft = vec3(0.75, 0.75, 0.75) * leftSweep;
-        vec3 silverRight = vec3(0.68, 0.68, 0.68) * rightSweep;
-        float alpha = (leftSweep + rightSweep) * edge * 0.018;
-        gl_FragColor = vec4(silverLeft + silverRight, alpha);
+        vec2 p = vUv * 2.0 - 1.0;
+        float dist = length(p * vec2(1.0, 1.25));
+        float sheen = pow(smoothstep(1.0, 0.0, dist), 2.8) * 0.42;
+        float coreShadow = 1.0 - smoothstep(0.05, 0.32, dist);
+        float horizonRing = smoothstep(0.008, 0.0, abs(dist - 0.34)) * (0.14 + uBeamStrength * 0.16);
+        float centerPool = exp(-dist * dist * 16.0) * 0.18 * uBeamStrength;
+        vec3 col = mix(uSheenColor * sheen, vec3(0.012, 0.014, 0.018), coreShadow * 0.65);
+        col += uRingColor * (horizonRing + centerPool);
+        float alpha = clamp((sheen + horizonRing + centerPool + coreShadow * 0.25) * uOpacity, 0.0, 0.92);
+        gl_FragColor = vec4(col, alpha);
       }
     `,
-    toneMapped: false,
   });
-  const coating = new THREE.Mesh(coatingGeometry, coatingMaterial);
-  coating.name = 'OpticalCoating';
-  coating.position.z = frontZ + depthStep * 3;
-  coating.renderOrder = 4;
-  coating.visible = true;
-  opticalStack.add(coating);
+  const floorPlane = new THREE.Mesh(floorGeo, floorMat);
+  floorPlane.rotation.x = -Math.PI / 2;
+  floorPlane.position.set(0, 0, baseLensZ);
+  floorGroup.add(floorPlane);
+  scene.add(floorGroup);
 
-  const highlightGeometry = new THREE.TorusGeometry(opticalRadius * 0.92, 0.0045, 8, 96, 1.02);
-  const highlightMaterial = new THREE.MeshBasicMaterial({
-    color: 0xe5e4e2,
-    transparent: true,
-    opacity: 0.12,
-    depthWrite: false,
-    toneMapped: false,
-  });
-  const highlight = new THREE.Mesh(highlightGeometry, highlightMaterial);
-  highlight.name = 'GlassHighlight';
-  highlight.position.z = frontZ + depthStep * 4;
-  highlight.rotation.z = 1.94;
-  highlight.renderOrder = 5;
-  highlight.visible = true;
-  opticalStack.add(highlight);
+  // Top, left, and right neutral studio lights to preserve solid-black contrast
+  // while sculpting crisp specular edges on the lens bezel and grip ridges.
+  const ambient = new THREE.AmbientLight(0xd8d8d6, 0.12);
+  const topLight = new THREE.DirectionalLight(0xf5f5f3, 2.35);
+  topLight.position.set(0, 7.2, 2.2);
+  const leftLight = new THREE.DirectionalLight(0xededeb, 2.05);
+  leftLight.position.set(-6.5, 2.2, 3.2);
+  const rightLight = new THREE.DirectionalLight(0xe5e4e2, 1.75);
+  rightLight.position.set(6.5, 2.2, 3.2);
+  const projectorGlow = new THREE.PointLight(0xe5e4e2, 0, 8.5, 1.8);
+  projectorGlow.position.set(0, 0.95, digitalSceneConfig.globe.position[2]);
 
-  const quadrantArc = Math.PI * 0.5;
-  const sectorGap = quadrantArc * 0.08;
-  const labelAlabaster = new THREE.Color(0xdad9d6);
-  const labelActiveTint = new THREE.Color(0xffffff);
-
-  segmentSpecs.forEach(({ id, lines, centerAngle }) => {
-    const button = navButtons.get(id);
-    if (!button) return;
-
-    button.mesh.geometry.computeBoundingBox();
-    const buttonFrontZ = button.mesh.geometry.boundingBox?.max.z ?? 0.142;
-
-    const sectorStart = centerAngle - quadrantArc * 0.5 + sectorGap * 0.5;
-    const sectorLength = quadrantArc - sectorGap;
-    const labelTexture = createQuadrantLabelTexture(
-      lines,
-      centerAngle,
-      navigationLabelRadius,
-      buttonBezelOuterRadius,
-      maxAnisotropy,
-    );
-    const labelGeometry = new THREE.RingGeometry(
-      navigationInnerRadius,
-      buttonBezelOuterRadius,
-      64,
-      1,
-      sectorStart,
-      sectorLength,
-    );
-    const labelMaterial = new THREE.MeshBasicMaterial({
-      map: labelTexture,
-      color: labelAlabaster.clone(),
-      transparent: true,
-      opacity: 0.84,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const labelMesh = new THREE.Mesh(labelGeometry, labelMaterial);
-    labelMesh.name = `BezelLabel-${id}`;
-    labelMesh.position.z = buttonFrontZ + 0.0014;
-    labelMesh.renderOrder = 6;
-    labelMesh.raycast = () => {};
-    button.mesh.add(labelMesh);
-    button.labelMaterial = labelMaterial;
-
-    const accentArcRadius = navigationInnerRadius + (buttonBezelOuterRadius - navigationInnerRadius) * 0.08;
-    const accentGeometry = new THREE.TorusGeometry(
-      accentArcRadius,
-      (buttonBezelOuterRadius - navigationInnerRadius) * 0.022,
-      8,
-      72,
-      quadrantArc * 0.56,
-    );
-    accentGeometry.rotateZ(centerAngle - quadrantArc * 0.28);
-    const accentMaterial = new THREE.MeshBasicMaterial({
-      color: 0xe5e4e2,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const accentMesh = new THREE.Mesh(accentGeometry, accentMaterial);
-    accentMesh.name = `BezelAccent-${id}`;
-    accentMesh.position.z = buttonFrontZ + 0.002;
-    accentMesh.renderOrder = 7;
-    accentMesh.raycast = () => {};
-    button.mesh.add(accentMesh);
-    button.accentMaterial = accentMaterial;
-  });
-
-  lensHolder.add(opticalStack);
-  opticalStack.visible = true;
-  irisBlades.forEach(blade => { blade.visible = true; });
-
-  const ambient = new THREE.AmbientLight(0xd8d8d8, 0.14);
-  const key = new THREE.DirectionalLight(0xf0f0f0, 2.15);
-  key.position.set(-4.8, 6.2, 7.2);
-  const rim = new THREE.DirectionalLight(0xdcdcdc, 1.35);
-  rim.position.set(5.2, 1.8, 4.8);
-  const accentRim = new THREE.PointLight(0xc8c8c8, 5.2, 10, 2);
-  accentRim.position.set(-3.8, -1.8, 3.2);
-  const topGlint = new THREE.PointLight(0xffffff, 4.5, 8, 2);
-  topGlint.position.set(-1.4, 4.7, 4.4);
-  scene.add(ambient, key, rim, accentRim, topGlint);
+  const spotConfig = digitalSceneConfig.lighting.spotlight;
+  const globeSpotlight = new THREE.SpotLight(
+    spotConfig.color,
+    spotConfig.intensity,
+    spotConfig.distance,
+    spotConfig.angle,
+    spotConfig.penumbra,
+    spotConfig.decay,
+  );
+  globeSpotlight.position.set(
+    spotConfig.anchor[0],
+    spotConfig.anchor[1] - spotConfig.cordLength - 0.44,
+    spotConfig.anchor[2],
+  );
+  globeSpotlight.target.position.set(...spotConfig.target);
+  scene.add(
+    ambient,
+    topLight,
+    leftLight,
+    rightLight,
+    projectorGlow,
+    globeSpotlight,
+    globeSpotlight.target,
+  );
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2(2, 2);
-  const navRaycastTargets = Array.from(navButtons.values(), button => button.mesh);
+
+  let livePortal: LiveStudioPortal | undefined;
+  let projector: HologramProjector | undefined;
+  let irisCyclePhase = 0;
+  let projectorTask: Promise<void> | undefined;
+  let isExploring = false;
+  let exploreProgress = 0;
+  let irisOpened = false;
+  let activeSegment: PreviewId = 'business-marketing';
+  let currentProjectorZ: number = digitalSceneConfig.globe.position[2];
+  let targetProjectorZ: number = digitalSceneConfig.globe.position[2];
+
+  const freezeRot = new THREE.Euler();
+  const freezePos = new THREE.Vector3();
+  let freezeScale = baseScale;
+
   let revealActive = shouldReveal;
   let revealProgress = shouldReveal ? 1 : 0;
-  if (!shouldReveal) {
-    lensHolder.scale.setScalar(baseLensScale * 0.955);
-  }
-  let livePortal: LiveStudioPortal | undefined;
-  let candidateButton: PreviewId | null = null;
-  let candidateSince = 0;
-  let activeButton: PreviewId | null = null;
-  let lastReportedActive: PreviewId | null = null;
-  let externalHoverId: PreviewId | null = null;
-  let pointerHoverId: PreviewId | null = null;
-  let displayedPreview: PreviewId = 'business-marketing';
-  let pendingPreview: PreviewId | null = null;
-  let previewOpacity = 0;
-  let previewOpacityTarget = 0;
-  let previousFrame = performance.now();
-  let animationFrame = 0;
-  type LensMotion = 'closed' | 'opening' | 'open' | 'closing';
-  let lensMotion: LensMotion = 'closed';
-  let queuedOpen = false;
-  let queuedClose = false;
-
-  function playOpenAnimation() {
-    if (lensMotion === 'opening' || lensMotion === 'open') return;
-    if (lensMotion === 'closing') {
-      queuedOpen = true;
-      return;
-    }
-    queuedOpen = false;
-    queuedClose = false;
-    closeAction.stop();
-    openAction.reset();
-    openAction.paused = false;
-    openAction.timeScale = prefersReducedMotion ? 4 : 1;
-    openAction.play();
-    lensMotion = 'opening';
-  }
-
-  function playCloseAnimation() {
-    if (lensMotion === 'closing' || lensMotion === 'closed') return;
-    if (lensMotion === 'opening') {
-      queuedClose = true;
-      return;
-    }
-    queuedClose = false;
-    queuedOpen = false;
-    openAction.stop();
-    closeAction.reset();
-    closeAction.paused = false;
-    closeAction.timeScale = prefersReducedMotion ? 4 : 1;
-    closeAction.play();
-    lensMotion = 'closing';
-  }
-
-  function onMixerFinished(event: { action: THREE.AnimationAction }) {
-    if (event.action === openAction) {
-      lensMotion = 'open';
-      if (queuedClose || activeButton === null) playCloseAnimation();
-      return;
-    }
-    if (event.action === closeAction) {
-      lensMotion = 'closed';
-      if (queuedOpen || activeButton !== null) playOpenAnimation();
-    }
-  }
-  mixer.addEventListener('finished', onMixerFinished);
-
-  function setActiveButton(id: PreviewId | null) {
-    if (id === activeButton) return;
-    activeButton = id;
-    if (id === null) {
-      pendingPreview = null;
-      previewOpacityTarget = 0;
-      queuedOpen = false;
-      playCloseAnimation();
-    } else {
-      if (id !== displayedPreview) {
-        pendingPreview = id;
-        previewOpacityTarget = 0;
-      }
-      queuedClose = false;
-      playOpenAnimation();
-    }
-    if (lastReportedActive !== activeButton) {
-      lastReportedActive = activeButton;
-      options.onActiveChange?.(activeButton);
-    }
-  }
-
-  function syncCandidate(now = performance.now(), immediate = false) {
-    const nextCandidate = externalHoverId ?? pointerHoverId;
-    if (nextCandidate !== candidateButton) {
-      candidateButton = nextCandidate;
-      candidateSince = now;
-      canvas.style.cursor = pointerHoverId ? 'pointer' : '';
-    }
-    if (nextCandidate === null) {
-      setActiveButton(null);
-      return;
-    }
-    if (immediate) {
-      setActiveButton(nextCandidate);
-    }
-  }
-
-  function setHoveredId(id: PreviewId | null) {
-    if (disposed) return;
-    externalHoverId = id;
-    syncCandidate(performance.now(), true);
-  }
-
-  let downHit: { id: PreviewId | null; x: number; y: number } | null = null;
   let isTransitioning = false;
-  let transitionTargetId: PreviewId | null = null;
-  let transitionDelayRemaining = 0;
   let transitionProgress = 0;
   let transitionPreloadReady = true;
   let transitionCompleted = false;
-  const cameraRestPos = new THREE.Vector3(0, 1.22, 7.08);
-  const cameraRestLook = new THREE.Vector3(0, 1.62, 0);
-  const cameraZoomPos = new THREE.Vector3(
-    lensHolder.position.x,
-    lensHolder.position.y,
-    lensHolder.position.z + previewZ * baseLensScale + (camera.fov > 46 ? 0.54 : 0.44),
-  );
-  const cameraZoomLook = new THREE.Vector3(
-    lensHolder.position.x,
-    lensHolder.position.y,
-    lensHolder.position.z,
-  );
-  const currentLookAt = cameraRestLook.clone();
+  let transitionTargetId: PreviewId = 'business-marketing';
 
-  function hitTestClient(clientX: number, clientY: number): PreviewId | null {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    lensHolder.updateMatrixWorld(true);
-    raycaster.setFromCamera(pointer, camera);
-    const hit = raycaster.intersectObjects(navRaycastTargets, false)[0];
-    return hit ? navNodeIds[hit.object.name] : null;
+  let narrowViewport = mobile;
+  let pointerTargetX = 0;
+  let pointerTargetY = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+  let downPoint: { x: number; y: number } | null = null;
+  let elapsed = 0;
+  let previousFrame = performance.now();
+  let animationFrame = 0;
+
+  function ensureProjectorLoaded() {
+    if (projectorTask || disposed) return projectorTask;
+    projectorTask = import('./hologramProjector')
+      .then(({ createHologramProjector }) => createHologramProjector(mobile, signal))
+      .then(instance => {
+        if (disposed || signal.aborted) {
+          instance.dispose();
+          return;
+        }
+        projector = instance;
+        projector.setBeamOrigin(0, downApertureTopY, currentProjectorZ);
+        projector.setRoom(activeSegment);
+        scene.add(projector.root);
+      })
+      .catch(error => {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        console.warn('Hologram projector could not load.', error);
+      });
+    return projectorTask;
+  }
+
+  function openIris() {
+    if (irisOpened) return;
+    irisOpened = true;
+    closeAction.stop();
+    openAction.enabled = true;
+    openAction.paused = false;
+    openAction.timeScale = prefersReducedMotion ? 4 : 1.45;
+    openAction.play();
+  }
+
+  function closeIris() {
+    if (!irisOpened) return;
+    irisOpened = false;
+    openAction.stop();
+    closeAction.reset();
+    closeAction.paused = false;
+    closeAction.timeScale = prefersReducedMotion ? 4 : 1.4;
+    closeAction.play();
   }
 
   function finishTransition() {
-    if (transitionCompleted || !transitionTargetId || disposed) return;
+    if (transitionCompleted || disposed) return;
     transitionCompleted = true;
     const path = segmentPaths[transitionTargetId];
     if (options.onNavigate) {
@@ -808,26 +528,57 @@ export async function mountHomeLensScene(
     }
   }
 
-  function navigateToButton(id: PreviewId) {
+  function explore() {
+    if (isExploring || isTransitioning || disposed) return;
+    isExploring = true;
+    exploreProgress = 0;
+    freezeRot.copy(lensHolder.rotation);
+    freezePos.copy(lensHolder.position);
+    freezeScale = lensHolder.scale.x;
+
+    options.onExploreStart?.();
+    options.onActiveChange?.(activeSegment);
+    void ensureProjectorLoaded();
+    warmBackgroundStudioAssets();
+
+    if (prefersReducedMotion) {
+      exploreProgress = 1;
+      openIris();
+    }
+  }
+
+  function selectSegment(id: PreviewId) {
     if (isTransitioning || disposed) return;
+    if (!isExploring) {
+      activeSegment = id;
+      targetProjectorZ = id === 'business-marketing' ? digitalSceneConfig.globe.position[2] : 0;
+      currentProjectorZ = targetProjectorZ;
+      explore();
+      return;
+    }
+    if (id === activeSegment) return;
+    activeSegment = id;
+    targetProjectorZ = id === 'business-marketing' ? digitalSceneConfig.globe.position[2] : 0;
+    projector?.setRoom(id);
+    options.onActiveChange?.(id);
+  }
+
+  function enterSegment(id?: PreviewId) {
+    const targetId = id ?? activeSegment;
+    if (isTransitioning || disposed) return;
+    transitionTargetId = targetId;
+    if (targetId !== activeSegment) {
+      selectSegment(targetId);
+    }
     isTransitioning = true;
-    transitionTargetId = id;
     transitionCompleted = false;
     transitionProgress = 0;
     canvas.style.cursor = 'default';
 
-    // Ensure the selected button presses, its iris opens, and its preview is active.
-    externalHoverId = id;
-    candidateButton = id;
-    candidateSince = performance.now() - HOVER_INTENT_MS;
-    setActiveButton(id);
+    projector?.captureGlobeSync();
+    closeIris();
 
-    const openDuration = openAction.getClip().duration;
-    const openingProgress = openDuration > 0 ? openAction.time / openDuration : 0;
-    const alreadyOpen = lensMotion === 'open' || (lensMotion === 'opening' && openingProgress >= 0.42);
-    transitionDelayRemaining = prefersReducedMotion ? 0 : alreadyOpen ? 0.08 : 0.44;
-
-    const path = segmentPaths[id];
+    const path = segmentPaths[targetId];
     const preload = options.onTransitionStart?.(path);
     if (preload && typeof (preload as Promise<void>).then === 'function') {
       transitionPreloadReady = false;
@@ -842,166 +593,245 @@ export async function mountHomeLensScene(
     }
   }
 
-  function findPreviewAtPointer(event: PointerEvent) {
-    if (isTransitioning) return;
-    if (event.pointerType === 'touch' && event.buttons === 0) return;
-    pointerHoverId = hitTestClient(event.clientX, event.clientY);
-    syncCandidate(performance.now(), false);
+  function hitTestInteractive(clientX: number, clientY: number) {
+    if (!isExploring) return { navId: null as PreviewId | null, hitHologram: false };
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { navId: null as PreviewId | null, hitHologram: false };
+    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, camera);
+
+    if (projector) {
+      const holoHits = raycaster.intersectObjects(projector.getInteractiveObjects(), true);
+      if (holoHits.length > 0) {
+        return { navId: null, hitHologram: true };
+      }
+    }
+    const navHits = raycaster.intersectObjects(navTargets, false);
+    if (navHits.length > 0) {
+      return { navId: navNodeIds[navHits[0].object.name] ?? null, hitHologram: false };
+    }
+    return { navId: null, hitHologram: false };
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    if (disposed || isTransitioning) return;
+    if (finePointer && !prefersReducedMotion) {
+      pointerTargetX = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+      pointerTargetY = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+    }
+    if (isExploring) {
+      const { navId, hitHologram } = hitTestInteractive(event.clientX, event.clientY);
+      canvas.style.cursor = navId || hitHologram ? 'pointer' : '';
+    }
+  }
+
+  function onPointerLeave() {
+    pointerTargetX = 0;
+    pointerTargetY = 0;
+    canvas.style.cursor = '';
   }
 
   function onPointerDown(event: PointerEvent) {
-    if (isTransitioning) return;
-    const hitId = hitTestClient(event.clientX, event.clientY);
-    downHit = { id: hitId, x: event.clientX, y: event.clientY };
-    if (event.pointerType !== 'mouse' && hitId) {
-      pointerHoverId = hitId;
-      syncCandidate(performance.now(), true);
-    }
-  }
-
-  function onPointerUp(event: PointerEvent) {
-    if (isTransitioning || event.pointerType === 'mouse' || !downHit) return;
-    const moved = Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y);
-    if (moved >= 20) return;
-    const hitId = hitTestClient(event.clientX, event.clientY) ?? downHit.id;
-    downHit = null;
-    if (hitId) navigateToButton(hitId);
+    downPoint = { x: event.clientX, y: event.clientY };
   }
 
   function onClick(event: MouseEvent) {
-    if (isTransitioning) return;
-    const fallbackId = downHit && Math.hypot(event.clientX - downHit.x, event.clientY - downHit.y) < 20
-      ? downHit.id
-      : null;
-    const hitId = hitTestClient(event.clientX, event.clientY) ?? fallbackId;
-    downHit = null;
-    if (hitId) navigateToButton(hitId);
-  }
-
-  function closePreview() {
-    if (isTransitioning) return;
-    downHit = null;
-    pointerHoverId = null;
-    syncCandidate(performance.now(), false);
-  }
-
-  function render(now = performance.now()) {
-    if (disposed) return;
-    const delta = Math.min(0.05, Math.max(0.001, (now - previousFrame) / 1000));
-    previousFrame = now;
-
-    if (candidateButton !== null && candidateButton !== activeButton &&
-        now - candidateSince >= HOVER_INTENT_MS) {
-      setActiveButton(candidateButton);
+    if (disposed || isTransitioning || !isExploring) return;
+    if (downPoint && Math.hypot(event.clientX - downPoint.x, event.clientY - downPoint.y) > 18) return;
+    const { navId, hitHologram } = hitTestInteractive(event.clientX, event.clientY);
+    if (hitHologram) {
+      enterSegment(activeSegment);
+    } else if (navId) {
+      if (navId === activeSegment) enterSegment(navId);
+      else selectSegment(navId);
     }
+  }
 
-    const buttonEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 15);
-    navButtons.forEach(button => {
-      const targetPress = button.id === activeButton ? 1 : 0;
-      button.press += (targetPress - button.press) * buttonEase;
-      button.mesh.position.z = button.baseZ - BUTTON_PRESS_DEPTH * button.press;
-      if (button.labelMaterial) {
-        button.labelMaterial.opacity = 0.84 + 0.16 * button.press;
-        button.labelMaterial.color.lerpColors(labelAlabaster, labelActiveTint, button.press);
+  function render(now: number) {
+    animationFrame = 0;
+    if (disposed || document.hidden) return;
+    const delta = Math.min((now - previousFrame) / 1000, 0.05);
+    previousFrame = now;
+    elapsed += delta;
+
+    if (!isExploring && !prefersReducedMotion) {
+      irisCyclePhase = elapsed * 1.45;
+      const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
+      const easedIris = cycle * cycle * (3 - 2 * cycle);
+      openAction.paused = true;
+      openAction.time = openDuration * (0.04 + 0.88 * easedIris);
+
+      const cycleIndex = Math.floor(irisCyclePhase / (Math.PI * 2)) % CYCLE_ORDER.length;
+      const cyclePage = CYCLE_ORDER[cycleIndex];
+      const portalAlpha = easedIris > 0.035 ? Math.min(1, (easedIris - 0.035) / 0.14) : 0;
+      previewMaterial.uniforms.previewOpacity.value = portalAlpha;
+      previewDisc.visible = portalAlpha > 0.005;
+
+      if (portalAlpha > 0.005) {
+        if (livePortal?.isReady() && livePortal.hasRoomReady(cyclePage)) {
+          livePortal.setRoom(cyclePage);
+          livePortal.updateAndRender(delta, now / 1000);
+          previewMaterial.uniforms.previewMap.value = livePortal.texture;
+        } else {
+          previewMaterial.uniforms.previewMap.value = previewTextures[cyclePage];
+        }
       }
-      if (button.accentMaterial) {
-        button.accentMaterial.opacity = button.press * 0.92;
-      }
-      const materials = Array.isArray(button.mesh.material)
-        ? button.mesh.material
-        : [button.mesh.material];
-      materials.forEach(material => {
-        if (!(material instanceof THREE.MeshStandardMaterial)) return;
-        material.emissive.set(0x464646);
-        material.emissiveIntensity = button.press * 0.42;
-      });
-    });
+    } else if (!isExploring && prefersReducedMotion) {
+      previewMaterial.uniforms.previewOpacity.value = 0.92;
+      previewMaterial.uniforms.previewMap.value = livePortal?.isReady()
+        ? livePortal.texture
+        : previewTextures['business-marketing'];
+      previewDisc.visible = true;
+    }
 
     mixer.update(delta);
 
-    const openDuration = openAction.getClip().duration;
-    const openingProgress = openDuration > 0 ? openAction.time / openDuration : 0;
-    const apertureHasRevealedPreview = lensMotion === 'open' ||
-      (lensMotion === 'opening' && openingProgress >= 0.35);
+    const revealMult = revealActive && revealProgress < 1
+      ? (() => {
+          revealProgress = Math.min(1, revealProgress + delta / 0.85);
+          const er = 1 - Math.pow(1 - revealProgress, 3);
+          renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * er;
+          return 0.96 + 0.04 * er;
+        })()
+      : 1;
 
-    // A destination change first fades the current portal down, switches room
-    // near black, then fades the new live destination back through the open iris.
-    if (pendingPreview !== null && previewOpacity <= 0.035) {
-      displayedPreview = pendingPreview;
-      livePortal?.setRoom(displayedPreview);
-      if (!livePortal?.isReady()) {
-        previewMaterial.uniforms.previewMap.value = previewTextures[displayedPreview];
+    if (finePointer && !prefersReducedMotion && delta > 0) {
+      const ease = 1 - Math.exp(-delta * 4.8);
+      pointerX += (pointerTargetX - pointerX) * ease;
+      pointerY += (pointerTargetY - pointerY) * ease;
+    }
+
+    const px = finePointer && !prefersReducedMotion ? pointerX * 0.19 : 0;
+    const py = finePointer && !prefersReducedMotion ? -pointerY * 0.075 : 0;
+
+    if (!isExploring) {
+      // Act 1: Front-facing animated studio hero lens with continuous iris breathing.
+      const idleYaw = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.55) * 0.055;
+      const idlePitch = prefersReducedMotion ? 0 : Math.cos(elapsed * 0.42) * 0.032;
+      const idleFloatY = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.82) * 0.038;
+
+      lensHolder.scale.setScalar(baseScale * revealMult);
+      lensHolder.position.set(0, baseLensY + idleFloatY, baseLensZ);
+      lensHolder.rotation.set(
+        idlePitch + pointerY * 0.08,
+        idleYaw + pointerX * 0.13,
+        pointerX * -0.02,
+      );
+      floorPlane.position.z = baseLensZ;
+
+      camera.fov = narrowViewport ? 50 : 40;
+      camera.position.copy(heroCamPos);
+      camera.lookAt(heroCamLook);
+    } else {
+      // Act 2: Lens smoothly turns up-facing & lowers flush underneath the 1:1 hologram.
+      if (exploreProgress < 1) {
+        exploreProgress = Math.min(1, exploreProgress + delta / 0.92);
+        if (exploreProgress > 0.34) openIris();
       }
-      previewDisc.name = `${displayedPreview}-preview`;
-      pendingPreview = null;
-    }
+      const et = exploreProgress;
+      const eEase = et < 0.5 ? 4 * et * et * et : 1 - Math.pow(-2 * et + 2, 3) / 2;
+      const previewFade = Math.max(0, 1 - eEase * 3.5);
+      previewMaterial.uniforms.previewOpacity.value = previewFade;
+      previewDisc.visible = previewFade > 0.005;
 
-    if (activeButton !== null && apertureHasRevealedPreview && pendingPreview === null) {
-      previewOpacityTarget = 1;
-    } else if (lensMotion === 'closing' || lensMotion === 'closed' || activeButton === null) {
-      previewOpacityTarget = 0;
-    }
+      currentProjectorZ += (targetProjectorZ - currentProjectorZ) * Math.min(1, delta * 8 + 0.08);
 
-    const previewEase = prefersReducedMotion ? 1 : 1 - Math.exp(-delta * 9);
-    previewOpacity += (previewOpacityTarget - previewOpacity) * previewEase;
-    previewMaterial.uniforms.previewTime.value = now / 1000;
+      const targetFov = narrowViewport ? marketingCamera.narrowFov : marketingCamera.fov;
+      const heroFov = narrowViewport ? 50 : 40;
+      const nextFov = THREE.MathUtils.lerp(heroFov, targetFov, eEase);
+      if (Math.abs(camera.fov - nextFov) > 0.01) {
+        camera.fov = nextFov;
+        camera.updateProjectionMatrix();
+      }
 
-    if (revealActive && revealProgress < 1) {
-      revealProgress = Math.min(1, revealProgress + delta / 0.85);
-      const easedReveal = 1 - Math.pow(1 - revealProgress, 3);
-      lensHolder.scale.setScalar(baseLensScale * (0.955 + 0.045 * easedReveal));
-      renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * easedReveal;
-    }
+      const pull = narrowViewport ? marketingCamera.narrowPull : 0;
+      const destCamX = px;
+      const destCamY = marketingCamera.cameraY + py;
+      const destCamZ = marketingCamera.distance + pull;
+      camera.position.set(
+        THREE.MathUtils.lerp(heroCamPos.x, destCamX, eEase),
+        THREE.MathUtils.lerp(heroCamPos.y, destCamY, eEase),
+        THREE.MathUtils.lerp(heroCamPos.z, destCamZ, eEase),
+      );
+      camera.lookAt(
+        0,
+        THREE.MathUtils.lerp(heroCamLook.y, marketingCamera.targetY + py * 0.25, eEase),
+        THREE.MathUtils.lerp(heroCamLook.z, 0, eEase),
+      );
 
-    let handoff = 0;
-    if (isTransitioning) {
-      if (transitionDelayRemaining > 0) {
-        transitionDelayRemaining = Math.max(0, transitionDelayRemaining - delta);
-      } else {
-        const zoomDuration = prefersReducedMotion ? 0.16 : 0.92;
-        const nextProgress = Math.min(1, transitionProgress + delta / zoomDuration);
-        // Never crossfade onto the live destination before its first WebGL frame is painted.
-        transitionProgress = transitionPreloadReady ? nextProgress : Math.min(0.62, nextProgress);
+      globeSpotlight.position.x = spotConfig.anchor[0] + px * 3.8;
+      globeSpotlight.position.z = spotConfig.anchor[2];
 
-        // power3.inOut curve matching the smooth optical push-in
+      lensHolder.scale.setScalar(THREE.MathUtils.lerp(freezeScale, downScale, eEase));
+      lensHolder.rotation.set(
+        THREE.MathUtils.lerp(freezeRot.x, -Math.PI / 2, eEase),
+        THREE.MathUtils.lerp(freezeRot.y, 0, eEase),
+        THREE.MathUtils.lerp(freezeRot.z, 0, eEase),
+      );
+      lensHolder.position.set(
+        0,
+        THREE.MathUtils.lerp(freezePos.y, downLensY, eEase),
+        THREE.MathUtils.lerp(freezePos.z, currentProjectorZ, eEase),
+      );
+      floorPlane.position.z = lensHolder.position.z;
+      projector?.setBeamOrigin(0, downApertureTopY, lensHolder.position.z);
+
+      const holoAppearance = eEase > 0.36 ? Math.min(1, (eEase - 0.36) / 0.56) : 0;
+
+      if (isTransitioning) {
+        const duration = prefersReducedMotion ? 0.16 : 0.86;
+        const nextProgress = Math.min(1, transitionProgress + delta / duration);
+        transitionProgress = transitionPreloadReady ? nextProgress : Math.min(0.38, nextProgress);
+
         const t = transitionProgress;
         const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 
-        camera.position.lerpVectors(cameraRestPos, cameraZoomPos, eased);
-        currentLookAt.lerpVectors(cameraRestLook, cameraZoomLook, eased);
-        camera.lookAt(currentLookAt);
+        const beamFade = Math.max(0, 1 - eased * 2.1) * holoAppearance;
+        const holoFade = Math.max(0, 1 - eased * 1.4);
+        projector?.setTransitionState(holoFade, beamFade, 1);
+        floorMat.uniforms.uBeamStrength.value = beamFade;
+        floorMat.uniforms.uOpacity.value = Math.max(0, 1 - eased * 1.25);
+        projectorGlow.intensity = 4.2 * beamFade;
+        lensHolder.position.y -= eased * 0.14;
 
-        const detailMix = Math.min(1, eased / 0.62);
-        previewMaterial.uniforms.detailZoom.value = detailMix;
-        previewMaterial.uniforms.previewZoom.value = 1 + 0.18 * eased;
-        previewMaterial.uniforms.exposure.value = 1.52 + 0.08 * eased;
-        glassMaterial.opacity = 0.06 * Math.max(0, 1 - eased * 1.8);
-        highlightMaterial.opacity = 0.12 * Math.max(0, 1 - eased * 1.8);
-
-        if (transitionPreloadReady && transitionProgress > 0.56) {
-          const handoffLinear = Math.min(1, (transitionProgress - 0.56) / 0.44);
-          handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
-          renderer.setClearColor(0x121212, 1 - handoff);
-          canvas.style.opacity = String(Math.max(0, 1 - Math.pow(handoff, 1.35)));
+        if (transitionPreloadReady && transitionProgress > 0.36) {
+          const handoffLinear = Math.min(1, (transitionProgress - 0.36) / 0.64);
+          const handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
+          const homePage = host.closest('.homepage');
+          if (homePage instanceof HTMLElement) {
+            homePage.style.setProperty('--home-handoff', String(handoff));
+          }
         }
 
         if (transitionProgress >= 1 && transitionPreloadReady) {
           finishTransition();
         }
+      } else {
+        projector?.setTransitionState(1, holoAppearance, holoAppearance);
+        floorMat.uniforms.uBeamStrength.value = holoAppearance;
+        projectorGlow.intensity = 4.2 * holoAppearance;
       }
-    }
 
-    const activePreviewOpacity = previewOpacity * (1 - handoff);
-    previewMaterial.uniforms.previewOpacity.value = activePreviewOpacity;
-
-    if (activePreviewOpacity > 0.004 && handoff < 0.75 && livePortal?.isReady()) {
-      livePortal.setRoom(displayedPreview);
-      livePortal.updateAndRender(delta, now / 1000, isTransitioning);
-      previewMaterial.uniforms.previewMap.value = livePortal.texture;
+      projector?.update(delta, now / 1000, globeSpotlight);
     }
 
     renderer.render(scene, camera);
-    animationFrame = requestAnimationFrame(render);
+    if (!prefersReducedMotion && !disposed && !document.hidden) {
+      animationFrame = requestAnimationFrame(render);
+    }
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      if (animationFrame) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = 0;
+      }
+    } else if (!disposed && !prefersReducedMotion && !animationFrame) {
+      previousFrame = performance.now();
+      animationFrame = requestAnimationFrame(render);
+    }
   }
 
   function reveal() {
@@ -1009,8 +839,9 @@ export async function mountHomeLensScene(
     revealActive = true;
     if (prefersReducedMotion) {
       revealProgress = 1;
-      lensHolder.scale.setScalar(baseLensScale);
+      lensHolder.scale.setScalar(baseScale);
       renderer.toneMappingExposure = BASE_EXPOSURE;
+      renderer.render(scene, camera);
     }
   }
 
@@ -1019,11 +850,14 @@ export async function mountHomeLensScene(
     const bounds = host.getBoundingClientRect();
     const width = Math.max(1, Math.round(bounds.width));
     const height = Math.max(1, Math.round(bounds.height));
-    const narrow = width < 768;
-    camera.fov = narrow ? homeLensConfig.camera.mobileFov : homeLensConfig.camera.desktopFov;
+    narrowViewport = width < 768 || mobile;
+    camera.fov = isExploring
+      ? (narrowViewport ? marketingCamera.narrowFov : marketingCamera.fov)
+      : (narrowViewport ? 50 : 40);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const dprCap = narrowViewport ? 1.25 : 1.5;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
     renderer.setSize(width, height, false);
     renderer.render(scene, camera);
   }
@@ -1032,17 +866,15 @@ export async function mountHomeLensScene(
     if (disposed) return;
     disposed = true;
     resizeObserver.disconnect();
-    cancelAnimationFrame(animationFrame);
-    if (ENABLE_LENS_INTERACTION) {
-      canvas.removeEventListener('pointermove', findPreviewAtPointer);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', closePreview);
-      canvas.removeEventListener('pointerleave', closePreview);
-      canvas.removeEventListener('click', onClick);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    if (finePointer) {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerleave', onPointerLeave);
     }
+    canvas.removeEventListener('pointerdown', onPointerDown);
+    canvas.removeEventListener('click', onClick);
+    if (animationFrame) cancelAnimationFrame(animationFrame);
     signal.removeEventListener('abort', dispose);
-    mixer.removeEventListener('finished', onMixerFinished);
     disposeModel(model);
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
@@ -1050,34 +882,31 @@ export async function mountHomeLensScene(
     livePortal?.dispose();
     previewGeometry.dispose();
     previewMaterial.dispose();
-    glassGeometry.dispose();
-    glassMaterial.dispose();
-    coatingGeometry.dispose();
-    coatingMaterial.dispose();
-    highlightGeometry.dispose();
-    highlightMaterial.dispose();
+    projector?.dispose();
+    floorGeo.dispose();
+    floorMat.dispose();
     scene.clear();
     environmentTarget.dispose();
     renderer.dispose();
     renderer.forceContextLoss();
-    host.parentElement?.style.removeProperty('--lens-veil-opacity');
+    const homePage = host.closest('.homepage');
+    if (homePage instanceof HTMLElement) {
+      homePage.style.removeProperty('--home-handoff');
+    }
     canvas.remove();
   }
 
   reportHomeLensStage('compiling', 0.94);
   try {
     livePortal = await createLiveStudioPortal(renderer, environmentTarget.texture, mobile, signal);
-    livePortal.setRoom(displayedPreview);
-    livePortal.updateAndRender(0, 0);
-    if (livePortal.isReady()) {
-      previewMaterial.uniforms.previewMap.value = livePortal.texture;
-    }
+    livePortal.setRoom('business-marketing');
+    livePortal.updateAndRender(0, 0, true);
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       dispose();
       throw error;
     }
-    console.warn('Live studio portal unavailable; falling back to static preview.', error);
+    console.warn('Live water-drop portal unavailable; falling back to static preview.', error);
   }
   if (signal.aborted) {
     dispose();
@@ -1092,19 +921,26 @@ export async function mountHomeLensScene(
 
   const resizeObserver = new ResizeObserver(fit);
   signal.addEventListener('abort', dispose, { once: true });
-  if (ENABLE_LENS_INTERACTION) {
-    canvas.addEventListener('pointermove', findPreviewAtPointer, { passive: true });
-    canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
-    canvas.addEventListener('pointerup', onPointerUp, { passive: true });
-    canvas.addEventListener('pointercancel', closePreview, { passive: true });
-    canvas.addEventListener('pointerleave', closePreview, { passive: true });
-    canvas.addEventListener('click', onClick);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  if (finePointer) {
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
   }
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
+  canvas.addEventListener('click', onClick);
   resizeObserver.observe(host);
   fit();
+  if (!prefersReducedMotion) {
+    animationFrame = requestAnimationFrame(render);
+  }
   reportHomeLensStage('ready', 1);
-  warmBackgroundStudioAssets();
-  animationFrame = requestAnimationFrame(render);
 
-  return { dispose, render, reveal, setHoveredId, selectSegment: navigateToButton };
+  return {
+    dispose,
+    reveal,
+    explore,
+    selectSegment,
+    enterSegment,
+    setHoveredId: (_id: PreviewId | null) => {},
+  };
 }
