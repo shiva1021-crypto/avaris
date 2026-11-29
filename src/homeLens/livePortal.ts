@@ -30,7 +30,7 @@ export async function createLiveStudioPortal(
   mobile: boolean,
   signal: AbortSignal,
 ): Promise<LiveStudioPortal> {
-  const size = mobile ? 256 : 384;
+  const size = mobile ? 448 : 512;
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,

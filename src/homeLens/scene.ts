@@ -109,7 +109,7 @@ export async function mountHomeLensScene(
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
   renderer.shadowMap.enabled = false;
-  const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
+  const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0a0a0a);
@@ -123,13 +123,13 @@ export async function mountHomeLensScene(
   scene.environmentIntensity = 0.48;
 
   const camera = new THREE.PerspectiveCamera(
-    mobile ? 50 : 40,
+    mobile ? 42 : 40,
     1,
     homeLensConfig.camera.near,
     homeLensConfig.camera.far,
   );
-  const heroCamPos = new THREE.Vector3(0, 1.48, mobile ? 7.6 : 6.9);
-  const heroCamLook = new THREE.Vector3(0, 1.52, -1.1);
+  const heroCamPos = new THREE.Vector3(0, mobile ? 1.5 : 1.48, mobile ? 7.15 : 6.9);
+  const heroCamLook = new THREE.Vector3(0, mobile ? 1.56 : 1.52, -1.1);
   camera.position.copy(heroCamPos);
   camera.lookAt(heroCamLook);
 
@@ -237,8 +237,12 @@ export async function mountHomeLensScene(
   openAction.time = 0;
   mixer.update(0);
 
-  const baseScale = mobile ? 2.48 : 3.22;
-  const baseLensY = mobile ? 1.54 : 1.52;
+  const rawLensBounds = new THREE.Box3().setFromObject(model);
+  const rawLensSize = rawLensBounds.getSize(new THREE.Vector3());
+  const lensLocalDiameter = Math.max(rawLensSize.x, rawLensSize.y, 0.85);
+
+  let baseScale = mobile ? 2.85 : 3.22;
+  let baseLensY = mobile ? 1.56 : 1.52;
   const baseLensZ = -1.1;
 
   const lensHolder = new THREE.Group();
@@ -552,10 +556,39 @@ export async function mountHomeLensScene(
     const width = Math.max(1, Math.round(bounds.width));
     const height = Math.max(1, Math.round(bounds.height));
     narrowViewport = width < 768 || mobile;
-    camera.fov = narrowViewport ? 50 : 40;
+    const portraitFrame = width < 768;
+    camera.fov = portraitFrame ? 42 : 40;
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    const dprCap = narrowViewport ? 1.25 : 1.5;
+
+    if (portraitFrame) {
+      heroCamPos.set(0, 1.52, 7.15);
+      heroCamLook.set(0, 1.58, -1.1);
+      baseLensY = 1.54;
+      const dist = heroCamPos.z - baseLensZ;
+      const halfVisH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * dist;
+      const halfVisW = halfVisH * camera.aspect;
+      const maxScaleByWidth = (halfVisW * 2 * 0.84) / lensLocalDiameter;
+      const maxScaleByHeight = (halfVisH * 2 * 0.5) / lensLocalDiameter;
+      baseScale = Math.min(3.22, Math.min(maxScaleByWidth, maxScaleByHeight));
+    } else {
+      heroCamPos.set(0, 1.48, 6.9);
+      heroCamLook.set(0, 1.52, -1.1);
+      baseLensY = 1.52;
+      baseScale = 3.22;
+    }
+
+    if (!isTransitioning) {
+      const revealMult = revealActive && revealProgress < 1
+        ? 0.96 + 0.04 * (1 - Math.pow(1 - revealProgress, 3))
+        : 1;
+      lensHolder.scale.setScalar(baseScale * revealMult);
+      lensHolder.position.y = baseLensY;
+      camera.position.copy(heroCamPos);
+      camera.lookAt(heroCamLook);
+    }
+
+    const dprCap = narrowViewport ? 2 : 1.75;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
     renderer.setSize(width, height, false);
     renderer.render(scene, camera);
