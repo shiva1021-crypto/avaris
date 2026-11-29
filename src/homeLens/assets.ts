@@ -1,4 +1,4 @@
-export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Interactive_Lens_Animated.glb';
+export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Final.glb';
 
 export const HOME_LENS_PREVIEW_SOURCES = {
   'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
@@ -22,10 +22,10 @@ export interface PreloadedHomeLensAssets {
   fromCache: boolean;
 }
 
-const CACHE_NAME = 'mybi-home-lens-assets-v1';
+const CACHE_NAME = 'mybi-home-lens-assets-v3';
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
-  [HOME_LENS_MODEL_URL]: 18_300_000,
+  [HOME_LENS_MODEL_URL]: 18_512_720,
   [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 1_941_000,
   [HOME_LENS_PREVIEW_SOURCES['shop-brand-films']]: 113_000,
   [HOME_LENS_PREVIEW_SOURCES['weddings-events']]: 58_000,

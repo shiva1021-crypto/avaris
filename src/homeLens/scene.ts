@@ -259,7 +259,7 @@ export async function mountHomeLensScene(
   }
 
   const model = gltf.scene;
-  model.name = 'MYBIInteractiveLensGLB';
+  model.name = 'MYBICinemaLensFinalGLB';
   const irisBlades: THREE.Mesh[] = [];
   const navButtons = new Map<PreviewId, NavButtonState>();
 
@@ -366,13 +366,15 @@ export async function mountHomeLensScene(
   scene.add(lensHolder);
 
   lensHolder.updateMatrixWorld(true);
-  const outerRing = model.getObjectByName('Outer_Focus_Ring_Precision_Knurl');
+  const outerRing = model.getObjectByName('MYBI_V5_Static_Outer_Rim')
+    ?? model.getObjectByName('Outer_Focus_Ring_Precision_Knurl')
+    ?? model.getObjectByName('Outer_Focus_Ring');
   const opticalSeat = model.getObjectByName('Glass_Seat_Trim');
   const innerRetaining = model.getObjectByName('Inner_Retaining_Rings');
   const outerRim = model.getObjectByName('Outer_Rim_Trim');
   const measuredOuterSize = outerRing
     ? new THREE.Box3().setFromObject(outerRing).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
-    : new THREE.Vector3(1.285312, 1.285312, 0);
+    : new THREE.Vector3(1.2913, 1.2913, 0.0193);
   const measuredOpticalSize = opticalSeat
     ? new THREE.Box3().setFromObject(opticalSeat).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(0.707925, 0.707963, 0);
@@ -382,7 +384,7 @@ export async function mountHomeLensScene(
   const measuredOuterRimSize = outerRim
     ? new THREE.Box3().setFromObject(outerRim).getSize(new THREE.Vector3()).divideScalar(lensHolder.scale.x)
     : new THREE.Vector3(1.250, 1.250, 0);
-  const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.98;
+  const opticalRadius = Math.min(measuredOpticalSize.x, measuredOpticalSize.y) * 0.5 * 0.955;
   const navigationInnerRadius = Math.min(measuredInnerRetainingSize.x, measuredInnerRetainingSize.y) * 0.5;
   const navigationOuterRadius = Math.min(measuredOuterRimSize.x, measuredOuterRimSize.y) * 0.5;
   const measuredNavOuterRadius = Array.from(navButtons.values()).reduce((maxR, button) => {
@@ -409,7 +411,7 @@ export async function mountHomeLensScene(
     const localBackZ = (bounds.min.z - lensHolder.position.z) / lensHolder.scale.z;
     return Math.min(backZ, localBackZ);
   }, Number.POSITIVE_INFINITY);
-  const previewZ = Number.isFinite(bladeBackZ) ? bladeBackZ - Math.max(depthStep * 0.5, 0.001) : frontZ;
+  const previewZ = Number.isFinite(bladeBackZ) ? bladeBackZ - Math.max(depthStep * 0.5, 0.007) : frontZ;
 
   Object.values(previewTextures).forEach(texture => {
     texture.colorSpace = THREE.SRGBColorSpace;
@@ -456,11 +458,6 @@ export async function mountHomeLensScene(
         float distanceFromCenter = length(centered) * 2.0;
         float vignette = mix(1.0, smoothstep(1.04, 0.26, distanceFromCenter), vignetteStrength);
         vec3 image = texture2D(previewMap, movingUv).rgb;
-        vec3 cool = vec3(0.84, 0.90, 0.96);
-        vec3 warmSilver = vec3(0.92, 0.93, 0.95);
-        float sideMix = smoothstep(0.12, 0.92, vUv.x);
-        vec3 coating = mix(cool, warmSilver, sideMix);
-        image = mix(image, image * coating, 0.14);
         image *= exposure * (0.64 + vignette * 0.36);
         gl_FragColor = vec4(image, previewOpacity);
       }
@@ -478,12 +475,12 @@ export async function mountHomeLensScene(
 
   const glassGeometry = new THREE.CircleGeometry(opticalRadius, 128);
   const glassMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x162533,
+    color: 0x141414,
     metalness: 0,
     roughness: 0.08,
     transmission: 0.62,
     transparent: true,
-    opacity: 0.19,
+    opacity: 0.14,
     thickness: 0.09,
     ior: 1.48,
     clearcoat: 1,
@@ -517,10 +514,10 @@ export async function mountHomeLensScene(
         float edge = smoothstep(0.18, 0.72, length(p) * 2.0);
         float leftSweep = smoothstep(0.58, 0.02, vUv.x) * smoothstep(0.02, 0.50, vUv.y);
         float rightSweep = smoothstep(0.42, 0.98, vUv.x) * smoothstep(0.95, 0.34, vUv.y);
-        vec3 blue = vec3(0.14, 0.42, 0.68) * leftSweep;
-        vec3 silverSweep = vec3(0.54, 0.64, 0.74) * rightSweep;
-        float alpha = (leftSweep + rightSweep) * edge * 0.08;
-        gl_FragColor = vec4(blue + silverSweep, alpha);
+        vec3 silverLeft = vec3(0.75, 0.75, 0.75) * leftSweep;
+        vec3 silverRight = vec3(0.68, 0.68, 0.68) * rightSweep;
+        float alpha = (leftSweep + rightSweep) * edge * 0.045;
+        gl_FragColor = vec4(silverLeft + silverRight, alpha);
       }
     `,
     toneMapped: false,
@@ -534,9 +531,9 @@ export async function mountHomeLensScene(
 
   const highlightGeometry = new THREE.TorusGeometry(opticalRadius * 0.92, 0.0045, 8, 96, 1.02);
   const highlightMaterial = new THREE.MeshBasicMaterial({
-    color: 0xdce9f1,
+    color: 0xe5e4e2,
     transparent: true,
-    opacity: 0.30,
+    opacity: 0.22,
     depthWrite: false,
     toneMapped: false,
   });
@@ -622,16 +619,16 @@ export async function mountHomeLensScene(
   opticalStack.visible = true;
   irisBlades.forEach(blade => { blade.visible = true; });
 
-  const ambient = new THREE.AmbientLight(0x536878, 0.12);
-  const key = new THREE.DirectionalLight(0xe5e4e2, 2.15);
+  const ambient = new THREE.AmbientLight(0xd8d8d8, 0.14);
+  const key = new THREE.DirectionalLight(0xf0f0f0, 2.15);
   key.position.set(-4.8, 6.2, 7.2);
-  const coolRim = new THREE.DirectionalLight(0x7892a3, 1.35);
-  coolRim.position.set(5.2, 1.8, 4.8);
-  const slateRim = new THREE.PointLight(0x536878, 6.2, 10, 2);
-  slateRim.position.set(-3.8, -1.8, 3.2);
+  const rim = new THREE.DirectionalLight(0xdcdcdc, 1.35);
+  rim.position.set(5.2, 1.8, 4.8);
+  const accentRim = new THREE.PointLight(0xc8c8c8, 5.2, 10, 2);
+  accentRim.position.set(-3.8, -1.8, 3.2);
   const topGlint = new THREE.PointLight(0xffffff, 4.5, 8, 2);
   topGlint.position.set(-1.4, 4.7, 4.4);
-  scene.add(ambient, key, coolRim, slateRim, topGlint);
+  scene.add(ambient, key, rim, accentRim, topGlint);
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2(2, 2);
@@ -894,7 +891,7 @@ export async function mountHomeLensScene(
         : [button.mesh.material];
       materials.forEach(material => {
         if (!(material instanceof THREE.MeshStandardMaterial)) return;
-        material.emissive.set(0x3a4a58);
+        material.emissive.set(0x464646);
         material.emissiveIntensity = button.press * 0.42;
       });
     });

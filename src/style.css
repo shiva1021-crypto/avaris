@@ -118,7 +118,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offs
   z-index: 0;
   background:
     radial-gradient(circle at 50% 48%, rgb(255 255 255 / 3%), transparent 56%),
-    radial-gradient(circle at 50% 50%, rgb(83 104 120 / 12%), transparent 68%),
+    radial-gradient(circle at 50% 50%, rgb(229 228 226 / 6%), transparent 68%),
     #121212;
   transition: opacity .72s var(--intro-ease) .1s;
 }
@@ -186,7 +186,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offs
   font-size: 11px;
   font-weight: 500;
   letter-spacing: .2em;
-  color: #7c8c9b;
+  color: #8e9196;
 }
 .intro-reticle {
   position: relative;
@@ -217,7 +217,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offs
   fill: none;
 }
 .intro-ring-guide {
-  stroke: rgb(83 104 120 / 28%);
+  stroke: rgb(229 228 226 / 20%);
   stroke-width: 1;
   stroke-dasharray: 2 7;
 }
@@ -226,7 +226,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offs
   stroke-width: 1.25;
 }
 .intro-ring-accent {
-  stroke: #536878;
+  stroke: #8a8d91;
   stroke-width: 1.75;
   stroke-linecap: round;
   opacity: .9;

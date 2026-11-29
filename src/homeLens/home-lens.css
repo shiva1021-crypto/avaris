@@ -81,7 +81,7 @@
 .home-lens-nav-index {
   font: 500 10px/1 ui-monospace, monospace;
   letter-spacing: .12em;
-  color: #7c8c9b;
+  color: #9a9da0;
 }
 
 .home-lens-mobile-bar {
@@ -135,13 +135,13 @@
 
   .home-lens-mobile-pill.is-active {
     border-color: rgb(229 228 226 / 62%);
-    background: rgb(83 104 120 / 26%);
+    background: rgb(229 228 226 / 12%);
   }
 
   .home-lens-mobile-index {
     font: 500 10px/1 ui-monospace, monospace;
     letter-spacing: .16em;
-    color: #9bb0c1;
+    color: #b8bcc0;
   }
 
   .home-lens-mobile-label {
