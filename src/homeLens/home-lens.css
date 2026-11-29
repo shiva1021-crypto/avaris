@@ -1,0 +1,42 @@
+.home-lens-hero {
+  --home-dial-size: min(72vh, 54vw);
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  background: #000;
+}
+
+.home-lens-canvas-host {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.home-lens-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Homepage header: retain the existing brand and menu system, while removing
+   the full navigation row from this composition. */
+.homepage .site-menu-toggle {
+  display: inline-flex !important;
+  margin-inline-start: auto;
+}
+
+.homepage .site-menu-toggle > span:first-child { display: none; }
+.homepage .menu-lines {
+  width: 25px;
+  height: 12px;
+}
+
+@media (max-width: 900px) {
+  .home-lens-hero { --home-dial-size: min(68vh, 70vw); }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .home-lens-hero { --home-dial-size: min(91vw, 58vh); }
+}
+
