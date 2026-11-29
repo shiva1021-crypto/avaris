@@ -99,7 +99,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offs
 
 .shutter-flash, .lens-blackout { position: fixed; inset: 0; opacity: 0; pointer-events: none; z-index: 100; }
 .shutter-flash { background: #fff; }
-.lens-blackout { background: #121212; }
+.lens-blackout { background: #030407; }
 .lens-arrival { opacity: 1; }
 .studio-intro {
   --intro-ease: cubic-bezier(0.65, 0.05, 0, 1);

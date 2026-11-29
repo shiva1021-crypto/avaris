@@ -1,3 +1,6 @@
+import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
+import { digitalSceneConfig } from '../digitalScene/config';
+
 export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Final.glb';
 
 export const HOME_LENS_PREVIEW_SOURCES = {
@@ -24,6 +27,23 @@ export interface PreloadedHomeLensAssets {
 
 const CACHE_NAME = 'mybi-home-lens-assets-v3';
 
+// Option A Stage 1 assets: homepage lens + lightweight core destination rooms.
+const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [
+  { url: digitalSceneConfig.character.url, estimatedBytes: 3_720_000 },
+  { url: digitalSceneConfig.globe.mask, estimatedBytes: 8_300 },
+  { url: digitalSceneConfig.weddingsEvents.modelUrl, estimatedBytes: 4_350_000 },
+  { url: digitalSceneConfig.aboutChair.modelUrl, estimatedBytes: 2_240_000 },
+];
+
+// Option A Stage 2 background warm-up (heavy Brand Films models, non-blocking).
+const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
+  digitalSceneConfig.brandFilms.headphonesUrl,
+  digitalSceneConfig.brandFilms.studioLightUrl,
+  digitalSceneConfig.brandFilms.screens.left,
+  digitalSceneConfig.brandFilms.screens.upperRight,
+  digitalSceneConfig.brandFilms.screens.lowerRight,
+];
+
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
   [HOME_LENS_MODEL_URL]: 18_512_720,
   [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 1_941_000,
@@ -49,6 +69,7 @@ let currentProgressState: HomeLensProgressState = {
 };
 
 let inFlightPreload: Promise<PreloadedHomeLensAssets> | null = null;
+let backgroundWarmStarted = false;
 
 function emitProgress(next: Partial<HomeLensProgressState>) {
   currentProgressState = {
@@ -108,7 +129,6 @@ async function isCachedResponseFresh(url: string, cached: Response): Promise<boo
     if (cachedModified && headModified && cachedModified !== headModified) return false;
     return true;
   } catch {
-    // Offline or HEAD timeout: prefer the cached binary for fast startup.
     return true;
   }
 }
@@ -207,14 +227,21 @@ async function fetchBinaryWithProgress(
   return { buffer, fromCache: false };
 }
 
+export function warmBackgroundStudioAssets() {
+  if (backgroundWarmStarted) return;
+  backgroundWarmStarted = true;
+  STAGE2_BACKGROUND_URLS.forEach(url => preloadCachedBinary(url));
+}
+
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
   if (inFlightPreload) return inFlightPreload;
 
   const previewEntries = Object.entries(HOME_LENS_PREVIEW_SOURCES) as Array<[PreviewId, string]>;
-  const allUrls = [HOME_LENS_MODEL_URL, ...previewEntries.map(([, url]) => url)];
-  const perFileProgress = new Map<string, { loaded: number; total: number }>(
-    allUrls.map(url => [url, { loaded: 0, total: ASSET_ESTIMATED_BYTES[url] ?? 100_000 }]),
-  );
+  const homeUrls = [HOME_LENS_MODEL_URL, ...previewEntries.map(([, url]) => url)];
+  const perFileProgress = new Map<string, { loaded: number; total: number }>([
+    ...homeUrls.map(url => [url, { loaded: 0, total: ASSET_ESTIMATED_BYTES[url] ?? 100_000 }] as const),
+    ...STAGE1_STUDIO_URLS.map(item => [item.url, { loaded: 0, total: item.estimatedBytes }] as const),
+  ]);
 
   const updateAggregateProgress = (anyFromCache: boolean) => {
     let loadedSum = 0;
@@ -224,7 +251,6 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
       totalSum += entry.total;
     });
     const ratio = totalSum > 0 ? loadedSum / totalSum : 0;
-    // Reserve 0.80 -> 1.00 for GLB parsing, texture decoding and shader compilation.
     emitProgress({
       stage: 'fetching',
       progress: Math.max(0.03, ratio * 0.8),
@@ -237,8 +263,10 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
   inFlightPreload = (async () => {
     try {
       let cachedHits = 0;
-      const results = await Promise.all(
-        allUrls.map(async url => {
+      const totalFiles = homeUrls.length + STAGE1_STUDIO_URLS.length;
+
+      const homePromise = Promise.all(
+        homeUrls.map(async url => {
           const estimated = ASSET_ESTIMATED_BYTES[url] ?? 100_000;
           const result = await fetchBinaryWithProgress(url, estimated, (loaded, total) => {
             perFileProgress.set(url, { loaded, total });
@@ -252,7 +280,30 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
         }),
       );
 
-      const resultMap = new Map(results);
+      // Option A: Preload core lightweight destination GLBs/masks during intro,
+      // never failing homepage boot if an optional room asset hiccups.
+      const studioStage1Promise = Promise.all(
+        STAGE1_STUDIO_URLS.map(async ({ url, estimatedBytes }) => {
+          try {
+            let hitFromCache = false;
+            await loadCachedBinary(url, (loaded, total, fromCache) => {
+              hitFromCache = fromCache;
+              perFileProgress.set(url, { loaded, total: Math.max(total, estimatedBytes) });
+              updateAggregateProgress(cachedHits > 0 || fromCache);
+            });
+            if (hitFromCache) {
+              cachedHits += 1;
+              updateAggregateProgress(true);
+            }
+          } catch {
+            perFileProgress.set(url, { loaded: estimatedBytes, total: estimatedBytes });
+            updateAggregateProgress(cachedHits > 0);
+          }
+        }),
+      );
+
+      const [homeResults] = await Promise.all([homePromise, studioStage1Promise]);
+      const resultMap = new Map(homeResults);
       const modelResult = resultMap.get(HOME_LENS_MODEL_URL)!;
 
       const previewBlobs = Object.fromEntries(
@@ -265,7 +316,7 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
       return {
         modelBuffer: modelResult.buffer,
         previewBlobs,
-        fromCache: cachedHits === allUrls.length,
+        fromCache: cachedHits === totalFiles,
       };
     } catch (error) {
       inFlightPreload = null;

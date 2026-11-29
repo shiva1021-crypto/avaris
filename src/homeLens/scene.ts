@@ -6,9 +6,11 @@ import {
   HOME_LENS_PREVIEW_SOURCES,
   preloadHomeLensAssets,
   reportHomeLensStage,
+  warmBackgroundStudioAssets,
   type PreviewId,
 } from './assets';
 import { homeLensConfig } from './config';
+import { createLiveStudioPortal, type LiveStudioPortal } from './livePortal';
 
 const ENABLE_LENS_INTERACTION = true;
 const HOVER_INTENT_MS = 180;
@@ -421,22 +423,30 @@ export async function mountHomeLensScene(
   const opticalStack = new THREE.Group();
   opticalStack.name = 'MYBIOpticalPreviewStack';
 
-  const previewGeometry = new THREE.CircleGeometry(opticalRadius, 128);
+  const domeScaleZ = 0.14;
+  const previewGeometry = new THREE.SphereGeometry(opticalRadius, 96, 48, 0, Math.PI * 2, 0, Math.PI * 0.5);
+  previewGeometry.rotateX(Math.PI * 0.5);
   const previewMaterial = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     uniforms: {
       previewMap: { value: previewTextures['business-marketing'] },
-      exposure: { value: 1.05 },
+      exposure: { value: 1.52 },
       previewOpacity: { value: 0 },
       previewTime: { value: 0 },
       previewZoom: { value: 1 },
-      vignetteStrength: { value: 1 },
+      detailZoom: { value: 0 },
+      domeRadius: { value: opticalRadius },
     },
     vertexShader: /* glsl */ `
+      uniform float domeRadius;
       varying vec2 vUv;
+      varying vec3 vDomeNormal;
       void main() {
-        vUv = uv;
+        vec2 normXY = position.xy / max(domeRadius, 0.0001);
+        float zSq = max(0.0, 1.0 - dot(normXY, normXY));
+        vDomeNormal = normalize(vec3(normXY, sqrt(zSq)));
+        vUv = normXY * 0.5 + 0.5;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
@@ -446,29 +456,40 @@ export async function mountHomeLensScene(
       uniform float previewOpacity;
       uniform float previewTime;
       uniform float previewZoom;
-      uniform float vignetteStrength;
+      uniform float detailZoom;
       varying vec2 vUv;
+      varying vec3 vDomeNormal;
+
       void main() {
-        float liveZoom = 0.93 / max(previewZoom, 0.5);
-        vec2 movingUv = (vUv - 0.5) * liveZoom + 0.5;
-        movingUv.x += sin(previewTime * 0.32) * 0.022 / max(previewZoom, 1.0);
-        movingUv.y += cos(previewTime * 0.24) * 0.012 / max(previewZoom, 1.0);
-        movingUv = clamp(movingUv, 0.002, 0.998);
-        vec2 centered = vUv - 0.5;
-        float distanceFromCenter = length(centered) * 2.0;
-        float vignette = mix(1.0, smoothstep(1.04, 0.26, distanceFromCenter), vignetteStrength);
-        vec3 image = texture2D(previewMap, movingUv).rgb;
-        image *= exposure * (0.64 + vignette * 0.36);
-        gl_FragColor = vec4(image, previewOpacity);
+        vec3 normal = normalize(vDomeNormal);
+        float curvature = 1.0 - clamp(detailZoom, 0.0, 1.0);
+
+        // Convex water-drop optical refraction (un-warps smoothly during page zoom)
+        vec3 refracted = refract(vec3(0.0, 0.0, -1.0), normal, 0.42 * curvature);
+        vec2 baseUv = (vUv - 0.5) / max(previewZoom, 0.5) + 0.5;
+        vec2 refractedUv = baseUv - refracted.xy * (0.28 * curvature);
+        refractedUv = clamp(refractedUv, 0.002, 0.998);
+
+        vec3 image = texture2D(previewMap, refractedUv).rgb;
+        image *= exposure;
+
+        float dist = length(vUv - 0.5) * 2.0;
+        float edgeShade = mix(1.0, 0.58 + 0.42 * (1.0 - pow(clamp(dist, 0.0, 1.0), 2.4)), curvature);
+        vec3 finalColor = image * edgeShade;
+
+        gl_FragColor = vec4(finalColor, previewOpacity);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
     toneMapped: true,
   });
   const previewDisc = new THREE.Mesh(previewGeometry, previewMaterial);
   previewDisc.name = 'BusinessMarketingPreview';
-  // The image is physically behind every authored iris blade. Depth testing,
-  // rather than a masking trick, lets the real GLB aperture reveal it.
-  previewDisc.position.z = previewZ;
+  // Position the convex droplet dome so its front apex sits at previewZ,
+  // physically behind every authored iris blade.
+  previewDisc.scale.set(1, 1, domeScaleZ);
+  previewDisc.position.z = previewZ - opticalRadius * domeScaleZ - 0.001;
   previewDisc.renderOrder = 1;
   previewDisc.visible = true;
   opticalStack.add(previewDisc);
@@ -480,12 +501,12 @@ export async function mountHomeLensScene(
     roughness: 0.08,
     transmission: 0.62,
     transparent: true,
-    opacity: 0.14,
+    opacity: 0.05,
     thickness: 0.09,
     ior: 1.48,
     clearcoat: 1,
     clearcoatRoughness: 0.06,
-    envMapIntensity: 1.15,
+    envMapIntensity: 0.75,
     depthWrite: false,
   });
   const glass = new THREE.Mesh(glassGeometry, glassMaterial);
@@ -516,7 +537,7 @@ export async function mountHomeLensScene(
         float rightSweep = smoothstep(0.42, 0.98, vUv.x) * smoothstep(0.95, 0.34, vUv.y);
         vec3 silverLeft = vec3(0.75, 0.75, 0.75) * leftSweep;
         vec3 silverRight = vec3(0.68, 0.68, 0.68) * rightSweep;
-        float alpha = (leftSweep + rightSweep) * edge * 0.045;
+        float alpha = (leftSweep + rightSweep) * edge * 0.018;
         gl_FragColor = vec4(silverLeft + silverRight, alpha);
       }
     `,
@@ -533,7 +554,7 @@ export async function mountHomeLensScene(
   const highlightMaterial = new THREE.MeshBasicMaterial({
     color: 0xe5e4e2,
     transparent: true,
-    opacity: 0.22,
+    opacity: 0.12,
     depthWrite: false,
     toneMapped: false,
   });
@@ -638,6 +659,7 @@ export async function mountHomeLensScene(
   if (!shouldReveal) {
     lensHolder.scale.setScalar(baseLensScale * 0.955);
   }
+  let livePortal: LiveStudioPortal | undefined;
   let candidateButton: PreviewId | null = null;
   let candidateSince = 0;
   let activeButton: PreviewId | null = null;
@@ -903,11 +925,14 @@ export async function mountHomeLensScene(
     const apertureHasRevealedPreview = lensMotion === 'open' ||
       (lensMotion === 'opening' && openingProgress >= 0.35);
 
-    // A destination change first fades the current image down, swaps the map
-    // near black, then fades the new destination back through the open iris.
+    // A destination change first fades the current portal down, switches room
+    // near black, then fades the new live destination back through the open iris.
     if (pendingPreview !== null && previewOpacity <= 0.035) {
       displayedPreview = pendingPreview;
-      previewMaterial.uniforms.previewMap.value = previewTextures[displayedPreview];
+      livePortal?.setRoom(displayedPreview);
+      if (!livePortal?.isReady()) {
+        previewMaterial.uniforms.previewMap.value = previewTextures[displayedPreview];
+      }
       previewDisc.name = `${displayedPreview}-preview`;
       pendingPreview = null;
     }
@@ -922,6 +947,12 @@ export async function mountHomeLensScene(
     previewOpacity += (previewOpacityTarget - previewOpacity) * previewEase;
     previewMaterial.uniforms.previewOpacity.value = previewOpacity;
     previewMaterial.uniforms.previewTime.value = now / 1000;
+
+    if (previewOpacity > 0.004 && livePortal?.isReady()) {
+      livePortal.setRoom(displayedPreview);
+      livePortal.updateAndRender(delta, now / 1000);
+      previewMaterial.uniforms.previewMap.value = livePortal.texture;
+    }
 
     if (revealActive && revealProgress < 1) {
       revealProgress = Math.min(1, revealProgress + delta / 0.85);
@@ -944,11 +975,16 @@ export async function mountHomeLensScene(
         currentLookAt.lerpVectors(cameraRestLook, cameraZoomLook, eased);
         camera.lookAt(currentLookAt);
 
-        previewMaterial.uniforms.previewZoom.value = 1 + 0.48 * eased;
-        previewMaterial.uniforms.vignetteStrength.value = 1 - eased;
-        previewMaterial.uniforms.exposure.value = 1.05 + 0.14 * eased;
-        glassMaterial.opacity = 0.19 * Math.max(0, 1 - eased * 1.45);
-        highlightMaterial.opacity = 0.30 * Math.max(0, 1 - eased * 1.65);
+        previewMaterial.uniforms.detailZoom.value = eased;
+        previewMaterial.uniforms.previewZoom.value = 1 + 0.26 * eased;
+        previewMaterial.uniforms.exposure.value = 1.52 + 0.12 * eased;
+        glassMaterial.opacity = 0.05 * Math.max(0, 1 - eased * 1.6);
+        highlightMaterial.opacity = 0.12 * Math.max(0, 1 - eased * 1.65);
+
+        const veilMix = transitionProgress > 0.76
+          ? Math.min(1, (transitionProgress - 0.76) / 0.24)
+          : 0;
+        host.parentElement?.style.setProperty('--lens-veil-opacity', String(veilMix * veilMix));
 
         if (transitionProgress >= 1 && transitionPreloadReady) {
           finishTransition();
@@ -1003,6 +1039,7 @@ export async function mountHomeLensScene(
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
     Object.values(previewTextures).forEach(texture => texture.dispose());
+    livePortal?.dispose();
     previewGeometry.dispose();
     previewMaterial.dispose();
     glassGeometry.dispose();
@@ -1015,10 +1052,29 @@ export async function mountHomeLensScene(
     environmentTarget.dispose();
     renderer.dispose();
     renderer.forceContextLoss();
+    host.parentElement?.style.removeProperty('--lens-veil-opacity');
     canvas.remove();
   }
 
   reportHomeLensStage('compiling', 0.94);
+  try {
+    livePortal = await createLiveStudioPortal(renderer, environmentTarget.texture, mobile, signal);
+    livePortal.setRoom(displayedPreview);
+    livePortal.updateAndRender(0, 0);
+    if (livePortal.isReady()) {
+      previewMaterial.uniforms.previewMap.value = livePortal.texture;
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      dispose();
+      throw error;
+    }
+    console.warn('Live studio portal unavailable; falling back to static preview.', error);
+  }
+  if (signal.aborted) {
+    dispose();
+    throw abortError();
+  }
   Object.values(previewTextures).forEach(texture => renderer.initTexture(texture));
   await renderer.compileAsync(scene, camera);
   if (signal.aborted) {
@@ -1039,6 +1095,7 @@ export async function mountHomeLensScene(
   resizeObserver.observe(host);
   fit();
   reportHomeLensStage('ready', 1);
+  warmBackgroundStudioAssets();
   animationFrame = requestAnimationFrame(render);
 
   return { dispose, render, reveal, setHoveredId, selectSegment: navigateToButton };

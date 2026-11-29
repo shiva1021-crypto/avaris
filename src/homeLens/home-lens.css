@@ -155,14 +155,9 @@
   position: fixed;
   inset: 0;
   z-index: 6;
-  background: #121212;
-  opacity: 0;
+  background: #030407;
+  opacity: var(--lens-veil-opacity, 0);
   pointer-events: none;
-  transition: opacity .34s cubic-bezier(0.65, 0.05, 0, 1) .68s;
-}
-
-.home-lens-hero.is-transitioning .home-lens-transition-veil {
-  opacity: 1;
 }
 
 .home-lens-hero.is-transitioning .home-lens-desktop-nav,

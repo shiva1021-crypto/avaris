@@ -29,18 +29,61 @@ async function writeCached(url: string, buffer: ArrayBuffer, contentType: string
   }
 }
 
+function concatChunks(chunks: Uint8Array[], totalBytes: number): ArrayBuffer {
+  const result = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result.buffer;
+}
+
 /** Fetch once per page session and keep the bytes in the Cache API for reloads. */
-export function loadCachedBinary(url: string): Promise<ArrayBuffer> {
+export function loadCachedBinary(
+  url: string,
+  onProgress?: (loaded: number, total: number, fromCache: boolean) => void,
+): Promise<ArrayBuffer> {
   const existing = pending.get(url);
-  if (existing) return existing;
+  if (existing) {
+    if (onProgress) {
+      void existing.then(buffer => onProgress(buffer.byteLength, buffer.byteLength, true)).catch(() => {});
+    }
+    return existing;
+  }
 
   const task = (async () => {
     const cached = await readCached(url);
-    if (cached) return cached;
+    if (cached) {
+      onProgress?.(cached.byteLength, cached.byteLength, true);
+      return cached;
+    }
 
     const response = await fetch(url);
     if (!response.ok) throw new Error(`The asset could not be loaded: ${url}`);
-    const buffer = await response.arrayBuffer();
+    const headerLength = Number(response.headers.get('content-length'));
+    const expectedTotal = Number.isFinite(headerLength) && headerLength > 0 ? headerLength : 0;
+
+    let buffer: ArrayBuffer;
+    if (!response.body) {
+      buffer = await response.arrayBuffer();
+      onProgress?.(buffer.byteLength, buffer.byteLength, false);
+    } else {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress?.(received, Math.max(expectedTotal, received), false);
+      }
+      buffer = concatChunks(chunks, received);
+      onProgress?.(received, received, false);
+    }
+
     await writeCached(url, buffer, response.headers.get('content-type'));
     return buffer;
   })();
