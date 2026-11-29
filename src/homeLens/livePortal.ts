@@ -19,6 +19,7 @@ export interface LiveStudioPortal {
   readonly isReady: () => boolean;
   readonly hasRoomReady: (id: PreviewId) => boolean;
   setRoom(id: PreviewId): void;
+  setPointer(nx: number, ny: number): void;
   updateAndRender(delta: number, elapsed: number, forceHighRate?: boolean): void;
   dispose(): void;
 }
@@ -29,7 +30,7 @@ export async function createLiveStudioPortal(
   mobile: boolean,
   signal: AbortSignal,
 ): Promise<LiveStudioPortal> {
-  const size = mobile ? 256 : 320;
+  const size = mobile ? 256 : 384;
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -45,11 +46,11 @@ export async function createLiveStudioPortal(
   portalScene.environment = environmentTexture;
   portalScene.environmentIntensity = 0.58;
 
-  const portalCamera = new THREE.PerspectiveCamera(42, 1, 0.05, 70);
+  const portalCamera = new THREE.PerspectiveCamera(48, 1, 0.05, 70);
   const lookAtTarget = new THREE.Vector3();
 
   // Mount the full studio room (walls, floor, pendant lamps, screen gallery, haze & lighting)
-  // so every preview inside the water drop shows the entire page environment.
+  // so every preview inside the water drop renders a true 360-degree studio view.
   const room = createDigitalMarketingRoom(mobile);
   room.pendant.visible = true;
   room.setMotionEnabled(true);
@@ -71,6 +72,8 @@ export async function createLiveStudioPortal(
   let lastRenderedRoomId: StudioRoomId | null = null;
   let timeSinceRender = 1;
   let accumulatedDelta = 0;
+  let pointerX = 0;
+  let pointerY = 0;
 
   function syncRoomVisibility(roomId: StudioRoomId) {
     if (globe) globe.root.visible = roomId === 'marketing';
@@ -82,26 +85,32 @@ export async function createLiveStudioPortal(
   function applyRoomCamera(roomId: StudioRoomId, elapsed: number) {
     const { hub } = digitalSceneConfig;
     const cfg = digitalSceneConfig.rooms[roomId];
-    const forwardX = Math.sin(cfg.yaw);
-    const forwardZ = -Math.cos(cfg.yaw);
-    const rightX = Math.cos(cfg.yaw);
-    const rightZ = Math.sin(cfg.yaw);
 
-    const driftX = Math.sin(elapsed * 0.45) * 0.08;
-    const driftY = Math.cos(elapsed * 0.36) * 0.035;
+    // Wide 360-degree orbital sweep + interactive cursor look around the studio hub.
+    const orbitYaw = Math.sin(elapsed * 0.42) * 0.34 + pointerX * 0.34;
+    const forwardX = Math.sin(cfg.yaw + orbitYaw);
+    const forwardZ = -Math.cos(cfg.yaw + orbitYaw);
+    const rightX = Math.cos(cfg.yaw + orbitYaw);
+    const rightZ = Math.sin(cfg.yaw + orbitYaw);
+
+    const lateralArc = Math.sin(elapsed * 0.42) * 0.85 + pointerX * 0.55;
+    const camY = cfg.cameraY + 0.16 + Math.sin(elapsed * 0.31) * 0.12 - pointerY * 0.18;
+    const targetY = cfg.targetY + 0.04 + pointerY * 0.14;
 
     portalCamera.position.set(
-      hub[0] + rightX * driftX,
-      cfg.cameraY + driftY,
-      hub[2] + rightZ * driftX,
+      hub[0] + rightX * lateralArc - forwardX * 0.45,
+      camY,
+      hub[2] + rightZ * lateralArc - forwardZ * 0.45,
     );
     lookAtTarget.set(
-      hub[0] + forwardX * cfg.distance,
-      cfg.targetY + driftY * 0.3,
-      hub[2] + forwardZ * cfg.distance,
+      hub[0] + Math.sin(cfg.yaw) * cfg.distance + rightX * (Math.sin(elapsed * 0.38) * 0.28),
+      targetY,
+      hub[2] - Math.cos(cfg.yaw) * cfg.distance + rightZ * (Math.sin(elapsed * 0.38) * 0.28),
     );
     portalCamera.lookAt(lookAtTarget);
-    const targetFov = mobile ? cfg.narrowFov : cfg.fov;
+
+    // Wide panoramic FOV gives the steven.com-like 360 camera look inside the water drop.
+    const targetFov = mobile ? 54 : 50;
     if (Math.abs(portalCamera.fov - targetFov) > 0.01) {
       portalCamera.fov = targetFov;
       portalCamera.updateProjectionMatrix();
@@ -143,7 +152,6 @@ export async function createLiveStudioPortal(
       .catch(() => {});
   }
 
-  // Only await the fast Globe mask on boot; heavier GLBs parse lazily in background.
   await loadGlobe(signal, { includeSurface: true, includeRings: false })
     .then(handle => {
       if (disposed || signal.aborted) {
@@ -172,6 +180,7 @@ export async function createLiveStudioPortal(
       isReady: () => false,
       hasRoomReady: () => false,
       setRoom() {},
+      setPointer() {},
       updateAndRender() {},
       dispose() {},
     };
@@ -209,13 +218,17 @@ export async function createLiveStudioPortal(
         if (nextRoom === 'brand-films') startBrandFilmsLoad();
       }
     },
+    setPointer(nx: number, ny: number) {
+      pointerX = nx;
+      pointerY = ny;
+    },
     updateAndRender(delta: number, elapsed: number, forceHighRate = false) {
       if (disposed) return;
 
       accumulatedDelta += delta;
       timeSinceRender += delta;
       const roomChanged = lastRenderedRoomId !== activeRoomId;
-      const minInterval = forceHighRate ? 0 : 1 / 20;
+      const minInterval = forceHighRate ? 0 : 1 / 30;
       if (!roomChanged && timeSinceRender < minInterval) return;
 
       const stepDelta = roomChanged ? Math.max(accumulatedDelta, 0.016) : Math.min(accumulatedDelta, 0.08);

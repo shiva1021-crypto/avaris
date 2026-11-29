@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { digitalSceneConfig } from '../digitalScene/config';
 import {
   decodeBlobToImage,
   HOME_LENS_PREVIEW_SOURCES,
@@ -11,8 +10,9 @@ import {
   type PreviewId,
 } from './assets';
 import { homeLensConfig } from './config';
-import type { HologramProjector } from './hologramProjector';
 import { createLiveStudioPortal, type LiveStudioPortal } from './livePortal';
+
+const BASE_EXPOSURE = 1.18;
 
 const CYCLE_ORDER: readonly PreviewId[] = [
   'business-marketing',
@@ -21,16 +21,7 @@ const CYCLE_ORDER: readonly PreviewId[] = [
   'our-work',
 ];
 
-const BASE_EXPOSURE = 1.32;
-
-const navNodeIds: Record<string, PreviewId> = {
-  Nav_Business: 'business-marketing',
-  Nav_Brand: 'shop-brand-films',
-  Nav_Wedding: 'weddings-events',
-  Nav_Work: 'our-work',
-};
-
-const segmentPaths: Record<PreviewId, string> = {
+const cyclePaths: Record<PreviewId, string> = {
   'business-marketing': '/services/',
   'shop-brand-films': '/brand-films/',
   'weddings-events': '/weddings-events/',
@@ -86,8 +77,6 @@ function disposeModel(root: THREE.Object3D) {
 export interface HomeLensMountOptions {
   deferReveal?: boolean;
   onNavigate?: (path: string) => void;
-  onActiveChange?: (id: PreviewId | null) => void;
-  onExploreStart?: () => void;
   onTransitionStart?: (path: string) => Promise<void> | void;
 }
 
@@ -111,7 +100,7 @@ export async function mountHomeLensScene(
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    alpha: true,
+    alpha: false,
     antialias: true,
     powerPreference: 'high-performance',
   });
@@ -123,7 +112,7 @@ export async function mountHomeLensScene(
   const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
 
   const scene = new THREE.Scene();
-  scene.background = null;
+  scene.background = new THREE.Color(0x0a0a0a);
 
   const environment = new RoomEnvironment();
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -131,9 +120,8 @@ export async function mountHomeLensScene(
   environment.dispose();
   pmrem.dispose();
   scene.environment = environmentTarget.texture;
-  scene.environmentIntensity = 0.78;
+  scene.environmentIntensity = 0.48;
 
-  const marketingCamera = digitalSceneConfig.rooms.marketing;
   const camera = new THREE.PerspectiveCamera(
     mobile ? 50 : 40,
     1,
@@ -184,7 +172,6 @@ export async function mountHomeLensScene(
   }
 
   const model = gltf.scene;
-  const navTargets: THREE.Mesh[] = [];
   let irisBackZ = Number.POSITIVE_INFINITY;
 
   model.traverse(object => {
@@ -192,9 +179,6 @@ export async function mountHomeLensScene(
     if (!object.name.startsWith('Iris_Blade_')) {
       object.updateMatrix();
       object.matrixAutoUpdate = false;
-    }
-    if (navNodeIds[object.name]) {
-      navTargets.push(object);
     }
 
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
@@ -207,13 +191,14 @@ export async function mountHomeLensScene(
       });
 
       if (material instanceof THREE.MeshStandardMaterial) {
-        material.envMapIntensity = 0.85;
+        // Balanced environment reflection preserves original dark finish with crisp bevels.
+        material.envMapIntensity = 0.72;
         if (object.name.startsWith('Iris_Blade_')) {
-          material.color.set(0x16181c);
-          material.metalness = 0.62;
-          material.roughness = 0.44;
-          material.emissive.set(0x060709);
-          material.emissiveIntensity = 0.16;
+          material.color.set(0x14161a);
+          material.metalness = 0.58;
+          material.roughness = 0.48;
+          material.emissive.set(0x050608);
+          material.emissiveIntensity = 0.12;
           material.side = THREE.DoubleSide;
         }
         material.needsUpdate = true;
@@ -228,6 +213,7 @@ export async function mountHomeLensScene(
   const closeClip = normalizedClips.get('Lens_Close');
   if (!openClip || !closeClip) {
     disposeModel(model);
+    Object.values(previewTextures).forEach(texture => texture.dispose());
     environmentTarget.dispose();
     renderer.dispose();
     canvas.remove();
@@ -254,13 +240,11 @@ export async function mountHomeLensScene(
   const baseScale = mobile ? 2.48 : 3.22;
   const baseLensY = mobile ? 1.54 : 1.52;
   const baseLensZ = -1.1;
-  const downScale = mobile ? 0.72 : 0.80;
 
   const lensHolder = new THREE.Group();
   lensHolder.name = 'MYBIHeroCameraLens';
   lensHolder.add(model);
 
-  // Measure iris back Z & optical seat radius at unit scale before transforming lensHolder.
   lensHolder.updateMatrixWorld(true);
   model.traverse(object => {
     if (object instanceof THREE.Mesh && object.name.startsWith('Iris_Blade_')) {
@@ -288,7 +272,7 @@ export async function mountHomeLensScene(
     toneMapped: true,
     uniforms: {
       previewMap: { value: previewTextures['business-marketing'] },
-      exposure: { value: 1.48 },
+      exposure: { value: 1.54 },
       previewOpacity: { value: 0 },
       previewZoom: { value: 1 },
       detailZoom: { value: 0 },
@@ -339,208 +323,78 @@ export async function mountHomeLensScene(
   previewDisc.visible = false;
   lensHolder.add(previewDisc);
 
-  // Measure downward upward-facing lens bounds once so it rests flush on floor y = 0.
-  lensHolder.rotation.set(-Math.PI / 2, 0, 0);
-  lensHolder.scale.setScalar(downScale);
-  lensHolder.position.set(0, 0, 0);
-  lensHolder.updateMatrixWorld(true);
-  const downBounds = new THREE.Box3().setFromObject(lensHolder);
-  const downLensY = -downBounds.min.y + 0.008;
-  const downApertureTopY = Math.max(0.10, downLensY + downBounds.max.y - 0.025);
-
-  // Restore initial centered front-facing pose.
-  lensHolder.rotation.set(0, 0, 0);
   lensHolder.position.set(0, baseLensY, baseLensZ);
   lensHolder.scale.setScalar(shouldReveal ? baseScale : baseScale * 0.96);
   lensHolder.updateMatrixWorld(true);
   scene.add(lensHolder);
 
-  // Balanced studio lighting across top, bottom, left, and right to reveal
-  // the lens's true original surface colors, chamfer edges, and lower knurling.
-  const ambient = new THREE.AmbientLight(0xdedede, 0.24);
-  const topLight = new THREE.DirectionalLight(0xf6f6f4, 2.1);
-  topLight.position.set(-0.4, 7.2, 3.6);
-  const bottomLight = new THREE.DirectionalLight(0xf0f0ee, 1.65);
-  bottomLight.position.set(0, -5.8, 3.8);
-  const leftLight = new THREE.DirectionalLight(0xf2f2f0, 2.15);
-  leftLight.position.set(-6.2, 1.4, 4.2);
-  const rightLight = new THREE.DirectionalLight(0xededeb, 1.95);
-  rightLight.position.set(6.2, 1.4, 4.2);
-  const bottomLeftLight = new THREE.PointLight(0xf2f2f0, 7.5, 14, 1.8);
-  bottomLeftLight.position.set(-4.2, -2.4, 3.4);
-  const bottomRightLight = new THREE.PointLight(0xf2f2f0, 7.5, 14, 1.8);
-  bottomRightLight.position.set(4.2, -2.4, 3.4);
-  const projectorGlow = new THREE.PointLight(0xe5e4e2, 0, 8.5, 1.8);
-  projectorGlow.position.set(0, 0.95, digitalSceneConfig.globe.position[2]);
-
-  const spotConfig = digitalSceneConfig.lighting.spotlight;
-  const globeSpotlight = new THREE.SpotLight(
-    spotConfig.color,
-    spotConfig.intensity,
-    spotConfig.distance,
-    spotConfig.angle,
-    spotConfig.penumbra,
-    spotConfig.decay,
-  );
-  globeSpotlight.position.set(
-    spotConfig.anchor[0],
-    spotConfig.anchor[1] - spotConfig.cordLength - 0.44,
-    spotConfig.anchor[2],
-  );
-  globeSpotlight.target.position.set(...spotConfig.target);
-  scene.add(
-    ambient,
-    topLight,
-    bottomLight,
-    leftLight,
-    rightLight,
-    bottomLeftLight,
-    bottomRightLight,
-    projectorGlow,
-    globeSpotlight,
-    globeSpotlight.target,
-  );
-
-  const raycaster = new THREE.Raycaster();
-  const pointer = new THREE.Vector2(2, 2);
+  // Balanced 4-way studio lighting (top, bottom, left, right) keeping matte-black depth.
+  const ambient = new THREE.AmbientLight(0xdadada, 0.14);
+  const topLight = new THREE.DirectionalLight(0xf6f6f4, 1.85);
+  topLight.position.set(0, 7.2, 3.8);
+  const bottomLight = new THREE.DirectionalLight(0xf0f0ee, 1.55);
+  bottomLight.position.set(0, -6.4, 3.8);
+  const leftLight = new THREE.DirectionalLight(0xf4f4f2, 1.65);
+  leftLight.position.set(-6.8, 0.4, 3.6);
+  const rightLight = new THREE.DirectionalLight(0xf2f2f0, 1.55);
+  rightLight.position.set(6.8, 0.4, 3.6);
+  scene.add(ambient, topLight, bottomLight, leftLight, rightLight);
 
   let livePortal: LiveStudioPortal | undefined;
-  let projector: HologramProjector | undefined;
   let irisCyclePhase = 0;
-  let projectorTask: Promise<void> | undefined;
-  let isExploring = false;
-  let exploreProgress = 0;
-  let irisOpened = false;
-  let activeSegment: PreviewId = 'business-marketing';
-  let currentProjectorZ: number = digitalSceneConfig.globe.position[2];
-  let targetProjectorZ: number = digitalSceneConfig.globe.position[2];
-
-  const freezeRot = new THREE.Euler();
-  const freezePos = new THREE.Vector3();
-  let freezeScale = baseScale;
-
+  let currentCyclePage: PreviewId = 'business-marketing';
   let revealActive = shouldReveal;
   let revealProgress = shouldReveal ? 1 : 0;
   let isTransitioning = false;
   let transitionProgress = 0;
   let transitionPreloadReady = true;
   let transitionCompleted = false;
-  let transitionTargetId: PreviewId = 'business-marketing';
+  let transitionTargetPath = '/services/';
 
   let narrowViewport = mobile;
   let pointerTargetX = 0;
   let pointerTargetY = 0;
   let pointerX = 0;
   let pointerY = 0;
-  let downPoint: { x: number; y: number } | null = null;
   let elapsed = 0;
   let previousFrame = performance.now();
   let animationFrame = 0;
 
-  function ensureProjectorLoaded() {
-    if (projectorTask || disposed) return projectorTask;
-    projectorTask = import('./hologramProjector')
-      .then(({ createHologramProjector }) => createHologramProjector(mobile, signal))
-      .then(instance => {
-        if (disposed || signal.aborted) {
-          instance.dispose();
-          return;
-        }
-        projector = instance;
-        projector.setBeamOrigin(0, downApertureTopY, currentProjectorZ);
-        projector.setRoom(activeSegment);
-        scene.add(projector.root);
-      })
-      .catch(error => {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        console.warn('Hologram projector could not load.', error);
-      });
-    return projectorTask;
+  function onPointerMove(event: PointerEvent) {
+    if (!finePointer || prefersReducedMotion || disposed || isTransitioning) return;
+    pointerTargetX = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    pointerTargetY = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
   }
 
-  function openIris() {
-    if (irisOpened) return;
-    irisOpened = true;
-    closeAction.stop();
-    openAction.enabled = true;
-    openAction.paused = false;
-    openAction.timeScale = prefersReducedMotion ? 4 : 1.45;
-    openAction.play();
-  }
-
-  function closeIris() {
-    if (!irisOpened) return;
-    irisOpened = false;
-    openAction.stop();
-    closeAction.reset();
-    closeAction.paused = false;
-    closeAction.timeScale = prefersReducedMotion ? 4 : 1.4;
-    closeAction.play();
+  function onPointerLeave() {
+    pointerTargetX = 0;
+    pointerTargetY = 0;
   }
 
   function finishTransition() {
     if (transitionCompleted || disposed) return;
     transitionCompleted = true;
-    const path = segmentPaths[transitionTargetId];
     if (options.onNavigate) {
-      options.onNavigate(path);
+      options.onNavigate(transitionTargetPath);
     } else {
-      window.location.assign(path);
+      window.location.assign(transitionTargetPath);
     }
   }
 
-  function explore() {
-    if (isExploring || isTransitioning || disposed) return;
-    isExploring = true;
-    exploreProgress = 0;
-    freezeRot.copy(lensHolder.rotation);
-    freezePos.copy(lensHolder.position);
-    freezeScale = lensHolder.scale.x;
-
-    options.onExploreStart?.();
-    options.onActiveChange?.(activeSegment);
-    void ensureProjectorLoaded();
-    warmBackgroundStudioAssets();
-
-    if (prefersReducedMotion) {
-      exploreProgress = 1;
-      openIris();
-    }
-  }
-
-  function selectSegment(id: PreviewId) {
+  function explore(path?: string) {
     if (isTransitioning || disposed) return;
-    if (!isExploring) {
-      activeSegment = id;
-      targetProjectorZ = id === 'business-marketing' ? digitalSceneConfig.globe.position[2] : 0;
-      currentProjectorZ = targetProjectorZ;
-      explore();
-      return;
-    }
-    if (id === activeSegment) return;
-    activeSegment = id;
-    targetProjectorZ = id === 'business-marketing' ? digitalSceneConfig.globe.position[2] : 0;
-    projector?.setRoom(id);
-    options.onActiveChange?.(id);
-  }
-
-  function enterSegment(id?: PreviewId) {
-    const targetId = id ?? activeSegment;
-    if (isTransitioning || disposed) return;
-    transitionTargetId = targetId;
-    if (targetId !== activeSegment) {
-      selectSegment(targetId);
-    }
     isTransitioning = true;
     transitionCompleted = false;
     transitionProgress = 0;
-    canvas.style.cursor = 'default';
+    transitionTargetPath = path ?? cyclePaths[currentCyclePage];
 
-    projector?.captureGlobeSync();
-    closeIris();
+    closeAction.stop();
+    openAction.enabled = true;
+    openAction.paused = false;
+    openAction.timeScale = prefersReducedMotion ? 4 : 1.45;
+    openAction.play();
 
-    const path = segmentPaths[targetId];
-    const preload = options.onTransitionStart?.(path);
+    const preload = options.onTransitionStart?.(transitionTargetPath);
     if (preload && typeof (preload as Promise<void>).then === 'function') {
       transitionPreloadReady = false;
       Promise.resolve(preload)
@@ -554,61 +408,6 @@ export async function mountHomeLensScene(
     }
   }
 
-  function hitTestInteractive(clientX: number, clientY: number) {
-    if (!isExploring) return { navId: null as PreviewId | null, hitHologram: false };
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return { navId: null as PreviewId | null, hitHologram: false };
-    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(pointer, camera);
-
-    if (projector) {
-      const holoHits = raycaster.intersectObjects(projector.getInteractiveObjects(), true);
-      if (holoHits.length > 0) {
-        return { navId: null, hitHologram: true };
-      }
-    }
-    const navHits = raycaster.intersectObjects(navTargets, false);
-    if (navHits.length > 0) {
-      return { navId: navNodeIds[navHits[0].object.name] ?? null, hitHologram: false };
-    }
-    return { navId: null, hitHologram: false };
-  }
-
-  function onPointerMove(event: PointerEvent) {
-    if (disposed || isTransitioning) return;
-    if (finePointer && !prefersReducedMotion) {
-      pointerTargetX = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-      pointerTargetY = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
-    }
-    if (isExploring) {
-      const { navId, hitHologram } = hitTestInteractive(event.clientX, event.clientY);
-      canvas.style.cursor = navId || hitHologram ? 'pointer' : '';
-    }
-  }
-
-  function onPointerLeave() {
-    pointerTargetX = 0;
-    pointerTargetY = 0;
-    canvas.style.cursor = '';
-  }
-
-  function onPointerDown(event: PointerEvent) {
-    downPoint = { x: event.clientX, y: event.clientY };
-  }
-
-  function onClick(event: MouseEvent) {
-    if (disposed || isTransitioning || !isExploring) return;
-    if (downPoint && Math.hypot(event.clientX - downPoint.x, event.clientY - downPoint.y) > 18) return;
-    const { navId, hitHologram } = hitTestInteractive(event.clientX, event.clientY);
-    if (hitHologram) {
-      enterSegment(activeSegment);
-    } else if (navId) {
-      if (navId === activeSegment) enterSegment(navId);
-      else selectSegment(navId);
-    }
-  }
-
   function render(now: number) {
     animationFrame = 0;
     if (disposed || document.hidden) return;
@@ -616,7 +415,14 @@ export async function mountHomeLensScene(
     previousFrame = now;
     elapsed += delta;
 
-    if (!isExploring && !prefersReducedMotion) {
+    if (finePointer && !prefersReducedMotion && delta > 0) {
+      const ease = 1 - Math.exp(-delta * 4.8);
+      pointerX += (pointerTargetX - pointerX) * ease;
+      pointerY += (pointerTargetY - pointerY) * ease;
+    }
+    livePortal?.setPointer(pointerX, pointerY);
+
+    if (!isTransitioning && !prefersReducedMotion) {
       irisCyclePhase = elapsed * 1.45;
       const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
       const easedIris = cycle * cycle * (3 - 2 * cycle);
@@ -624,21 +430,21 @@ export async function mountHomeLensScene(
       openAction.time = openDuration * (0.04 + 0.88 * easedIris);
 
       const cycleIndex = Math.floor(irisCyclePhase / (Math.PI * 2)) % CYCLE_ORDER.length;
-      const cyclePage = CYCLE_ORDER[cycleIndex];
+      currentCyclePage = CYCLE_ORDER[cycleIndex];
       const portalAlpha = easedIris > 0.035 ? Math.min(1, (easedIris - 0.035) / 0.14) : 0;
       previewMaterial.uniforms.previewOpacity.value = portalAlpha;
       previewDisc.visible = portalAlpha > 0.005;
 
       if (portalAlpha > 0.005) {
-        if (livePortal?.isReady() && livePortal.hasRoomReady(cyclePage)) {
-          livePortal.setRoom(cyclePage);
+        if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
+          livePortal.setRoom(currentCyclePage);
           livePortal.updateAndRender(delta, now / 1000);
           previewMaterial.uniforms.previewMap.value = livePortal.texture;
         } else {
-          previewMaterial.uniforms.previewMap.value = previewTextures[cyclePage];
+          previewMaterial.uniforms.previewMap.value = previewTextures[currentCyclePage];
         }
       }
-    } else if (!isExploring && prefersReducedMotion) {
+    } else if (!isTransitioning && prefersReducedMotion) {
       previewMaterial.uniforms.previewOpacity.value = 0.92;
       previewMaterial.uniforms.previewMap.value = livePortal?.isReady()
         ? livePortal.texture
@@ -657,119 +463,58 @@ export async function mountHomeLensScene(
         })()
       : 1;
 
-    if (finePointer && !prefersReducedMotion && delta > 0) {
-      const ease = 1 - Math.exp(-delta * 4.8);
-      pointerX += (pointerTargetX - pointerX) * ease;
-      pointerY += (pointerTargetY - pointerY) * ease;
-    }
+    const idleYaw = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.55) * 0.055;
+    const idlePitch = prefersReducedMotion ? 0 : Math.cos(elapsed * 0.42) * 0.032;
+    const idleFloatY = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.82) * 0.038;
 
-    const px = finePointer && !prefersReducedMotion ? pointerX * 0.19 : 0;
-    const py = finePointer && !prefersReducedMotion ? -pointerY * 0.075 : 0;
+    lensHolder.scale.setScalar(baseScale * revealMult);
+    lensHolder.position.set(0, baseLensY + idleFloatY, baseLensZ);
+    lensHolder.rotation.set(
+      idlePitch + pointerY * 0.08,
+      idleYaw + pointerX * 0.13,
+      pointerX * -0.02,
+    );
 
-    if (!isExploring) {
-      // Act 1: Front-facing animated studio hero lens with continuous iris breathing.
-      const idleYaw = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.55) * 0.055;
-      const idlePitch = prefersReducedMotion ? 0 : Math.cos(elapsed * 0.42) * 0.032;
-      const idleFloatY = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.82) * 0.038;
+    if (isTransitioning) {
+      const duration = prefersReducedMotion ? 0.16 : 0.78;
+      const nextProgress = Math.min(1, transitionProgress + delta / duration);
+      transitionProgress = transitionPreloadReady ? nextProgress : Math.min(0.45, nextProgress);
 
-      lensHolder.scale.setScalar(baseScale * revealMult);
-      lensHolder.position.set(0, baseLensY + idleFloatY, baseLensZ);
-      lensHolder.rotation.set(
-        idlePitch + pointerY * 0.08,
-        idleYaw + pointerX * 0.13,
-        pointerX * -0.02,
+      const t = transitionProgress;
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+      previewDisc.visible = true;
+      previewMaterial.uniforms.previewOpacity.value = 1;
+      previewMaterial.uniforms.detailZoom.value = Math.min(1, eased / 0.65);
+      previewMaterial.uniforms.previewZoom.value = 1 + 0.18 * eased;
+      if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
+        livePortal.setRoom(currentCyclePage);
+        livePortal.updateAndRender(delta, now / 1000, true);
+        previewMaterial.uniforms.previewMap.value = livePortal.texture;
+      }
+
+      camera.position.set(
+        0,
+        THREE.MathUtils.lerp(heroCamPos.y, baseLensY, eased),
+        THREE.MathUtils.lerp(heroCamPos.z, baseLensZ + 1.15, eased),
       );
+      camera.lookAt(0, THREE.MathUtils.lerp(heroCamLook.y, baseLensY, eased), baseLensZ);
 
-      camera.fov = narrowViewport ? 50 : 40;
+      if (transitionPreloadReady && transitionProgress > 0.42) {
+        const handoffLinear = Math.min(1, (transitionProgress - 0.42) / 0.58);
+        const handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
+        const homePage = host.closest('.homepage');
+        if (homePage instanceof HTMLElement) {
+          homePage.style.setProperty('--home-handoff', String(handoff));
+        }
+      }
+
+      if (transitionProgress >= 1 && transitionPreloadReady) {
+        finishTransition();
+      }
+    } else {
       camera.position.copy(heroCamPos);
       camera.lookAt(heroCamLook);
-    } else {
-      // Act 2: Lens smoothly turns up-facing & lowers flush underneath the 1:1 hologram.
-      if (exploreProgress < 1) {
-        exploreProgress = Math.min(1, exploreProgress + delta / 0.92);
-        if (exploreProgress > 0.34) openIris();
-      }
-      const et = exploreProgress;
-      const eEase = et < 0.5 ? 4 * et * et * et : 1 - Math.pow(-2 * et + 2, 3) / 2;
-      const previewFade = Math.max(0, 1 - eEase * 3.5);
-      previewMaterial.uniforms.previewOpacity.value = previewFade;
-      previewDisc.visible = previewFade > 0.005;
-
-      currentProjectorZ += (targetProjectorZ - currentProjectorZ) * Math.min(1, delta * 8 + 0.08);
-
-      const targetFov = narrowViewport ? marketingCamera.narrowFov : marketingCamera.fov;
-      const heroFov = narrowViewport ? 50 : 40;
-      const nextFov = THREE.MathUtils.lerp(heroFov, targetFov, eEase);
-      if (Math.abs(camera.fov - nextFov) > 0.01) {
-        camera.fov = nextFov;
-        camera.updateProjectionMatrix();
-      }
-
-      const pull = narrowViewport ? marketingCamera.narrowPull : 0;
-      const destCamX = px;
-      const destCamY = marketingCamera.cameraY + py;
-      const destCamZ = marketingCamera.distance + pull;
-      camera.position.set(
-        THREE.MathUtils.lerp(heroCamPos.x, destCamX, eEase),
-        THREE.MathUtils.lerp(heroCamPos.y, destCamY, eEase),
-        THREE.MathUtils.lerp(heroCamPos.z, destCamZ, eEase),
-      );
-      camera.lookAt(
-        0,
-        THREE.MathUtils.lerp(heroCamLook.y, marketingCamera.targetY + py * 0.25, eEase),
-        THREE.MathUtils.lerp(heroCamLook.z, 0, eEase),
-      );
-
-      globeSpotlight.position.x = spotConfig.anchor[0] + px * 3.8;
-      globeSpotlight.position.z = spotConfig.anchor[2];
-
-      lensHolder.scale.setScalar(THREE.MathUtils.lerp(freezeScale, downScale, eEase));
-      lensHolder.rotation.set(
-        THREE.MathUtils.lerp(freezeRot.x, -Math.PI / 2, eEase),
-        THREE.MathUtils.lerp(freezeRot.y, 0, eEase),
-        THREE.MathUtils.lerp(freezeRot.z, 0, eEase),
-      );
-      lensHolder.position.set(
-        0,
-        THREE.MathUtils.lerp(freezePos.y, downLensY, eEase),
-        THREE.MathUtils.lerp(freezePos.z, currentProjectorZ, eEase),
-      );
-      projector?.setBeamOrigin(0, downApertureTopY, lensHolder.position.z);
-
-      const holoAppearance = eEase > 0.36 ? Math.min(1, (eEase - 0.36) / 0.56) : 0;
-
-      if (isTransitioning) {
-        const duration = prefersReducedMotion ? 0.16 : 0.86;
-        const nextProgress = Math.min(1, transitionProgress + delta / duration);
-        transitionProgress = transitionPreloadReady ? nextProgress : Math.min(0.38, nextProgress);
-
-        const t = transitionProgress;
-        const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-
-        const beamFade = Math.max(0, 1 - eased * 2.1) * holoAppearance;
-        const holoFade = Math.max(0, 1 - eased * 1.4);
-        projector?.setTransitionState(holoFade, beamFade, 1);
-        projectorGlow.intensity = 4.2 * beamFade;
-        lensHolder.position.y -= eased * 0.14;
-
-        if (transitionPreloadReady && transitionProgress > 0.36) {
-          const handoffLinear = Math.min(1, (transitionProgress - 0.36) / 0.64);
-          const handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
-          const homePage = host.closest('.homepage');
-          if (homePage instanceof HTMLElement) {
-            homePage.style.setProperty('--home-handoff', String(handoff));
-          }
-        }
-
-        if (transitionProgress >= 1 && transitionPreloadReady) {
-          finishTransition();
-        }
-      } else {
-        projector?.setTransitionState(1, holoAppearance, holoAppearance);
-        projectorGlow.intensity = 4.2 * holoAppearance;
-      }
-
-      projector?.update(delta, now / 1000, globeSpotlight);
     }
 
     renderer.render(scene, camera);
@@ -807,9 +552,7 @@ export async function mountHomeLensScene(
     const width = Math.max(1, Math.round(bounds.width));
     const height = Math.max(1, Math.round(bounds.height));
     narrowViewport = width < 768 || mobile;
-    camera.fov = isExploring
-      ? (narrowViewport ? marketingCamera.narrowFov : marketingCamera.fov)
-      : (narrowViewport ? 50 : 40);
+    camera.fov = narrowViewport ? 50 : 40;
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     const dprCap = narrowViewport ? 1.25 : 1.5;
@@ -827,8 +570,6 @@ export async function mountHomeLensScene(
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
     }
-    canvas.removeEventListener('pointerdown', onPointerDown);
-    canvas.removeEventListener('click', onClick);
     if (animationFrame) cancelAnimationFrame(animationFrame);
     signal.removeEventListener('abort', dispose);
     disposeModel(model);
@@ -838,7 +579,6 @@ export async function mountHomeLensScene(
     livePortal?.dispose();
     previewGeometry.dispose();
     previewMaterial.dispose();
-    projector?.dispose();
     scene.clear();
     environmentTarget.dispose();
     renderer.dispose();
@@ -880,21 +620,17 @@ export async function mountHomeLensScene(
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
   }
-  canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
-  canvas.addEventListener('click', onClick);
   resizeObserver.observe(host);
   fit();
   if (!prefersReducedMotion) {
     animationFrame = requestAnimationFrame(render);
   }
+  warmBackgroundStudioAssets();
   reportHomeLensStage('ready', 1);
 
   return {
     dispose,
     reveal,
     explore,
-    selectSegment,
-    enterSegment,
-    setHoveredId: (_id: PreviewId | null) => {},
   };
 }

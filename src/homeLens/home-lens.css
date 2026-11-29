@@ -35,7 +35,7 @@
   transform: translateY(-50%);
   z-index: 4;
   pointer-events: none;
-  transition: opacity .36s ease, transform .42s ease;
+  transition: opacity .32s ease;
 }
 
 .home-hero-left {
@@ -103,7 +103,7 @@
   font: 600 13px/1 'Host Grotesk', 'DM Sans', sans-serif;
   letter-spacing: .06em;
   text-transform: uppercase;
-  transition: border-color .28s ease, background-color .28s ease, transform .32s ease, opacity .32s ease;
+  transition: border-color .28s ease, background-color .28s ease, transform .28s ease, opacity .28s ease;
 }
 
 .home-explore-dot {
@@ -132,118 +132,11 @@
   transform: translate(3px, -3px);
 }
 
-.home-lens-hero.is-exploring .home-hero-left,
-.home-lens-hero.is-exploring .home-hero-right,
-.home-lens-hero.is-exploring .home-hero-explore,
 .home-lens-hero.is-transitioning .home-hero-left,
 .home-lens-hero.is-transitioning .home-hero-right,
 .home-lens-hero.is-transitioning .home-hero-explore {
   opacity: 0;
   pointer-events: none;
-}
-
-.home-lens-hero.is-exploring .home-hero-explore {
-  transform: translateX(-50%) translateY(8px);
-}
-
-.home-holo-dock {
-  position: absolute;
-  left: 50%;
-  bottom: max(22px, calc(env(safe-area-inset-bottom) + 14px));
-  z-index: 5;
-  transform: translateX(-50%) translateY(10px);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100% - 28px);
-  padding: 6px;
-  border: 1px solid rgba(197, 201, 205, .14);
-  border-radius: 999px;
-  background: rgba(6, 9, 13, .78);
-  backdrop-filter: blur(12px);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity .44s ease .22s, transform .44s ease .22s;
-}
-
-.home-lens-hero.is-exploring .home-holo-dock {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
-}
-
-.home-lens-hero.is-transitioning .home-holo-dock {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity .24s ease;
-}
-
-.home-holo-pills {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.home-holo-pills::-webkit-scrollbar {
-  display: none;
-}
-
-.home-holo-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 36px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: rgba(197, 201, 205, .66);
-  font: 500 12px/1 'Host Grotesk', 'DM Sans', sans-serif;
-  letter-spacing: .02em;
-  white-space: nowrap;
-  transition: color .24s ease, background-color .24s ease, border-color .24s ease;
-}
-
-.home-holo-pill:hover,
-.home-holo-pill:focus-visible {
-  color: #f1f2f3;
-}
-
-.home-holo-pill.is-active {
-  border-color: rgba(229, 228, 226, .42);
-  background: rgba(229, 228, 226, .12);
-  color: #f1f2f3;
-}
-
-.home-holo-index {
-  font: 500 10px/1 ui-monospace, monospace;
-  letter-spacing: .12em;
-  color: rgba(197, 201, 205, .68);
-}
-
-.home-holo-enter {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 16px;
-  border: 1px solid rgba(241, 242, 243, .28);
-  border-radius: 999px;
-  background: rgba(241, 242, 243, .1);
-  color: #f1f2f3;
-  font: 600 12px/1 'Host Grotesk', 'DM Sans', sans-serif;
-  letter-spacing: .04em;
-  white-space: nowrap;
-  transition: background-color .24s ease, border-color .24s ease, transform .24s ease;
-}
-
-.home-holo-enter:hover,
-.home-holo-enter:focus-visible {
-  background: rgba(229, 228, 226, .22);
-  border-color: rgba(229, 228, 226, .68);
-  transform: translateY(-1px);
 }
 
 /* Homepage header: retain the existing brand and menu system, while keeping chrome minimal. */
@@ -285,33 +178,13 @@
   .home-hero-rule {
     display: none;
   }
-
-  .home-holo-dock {
-    width: calc(100% - 24px);
-    justify-content: space-between;
-  }
-
-  .home-holo-pill {
-    height: 34px;
-    padding: 0 11px;
-    font-size: 11px;
-  }
-
-  .home-holo-enter {
-    height: 34px;
-    padding: 0 13px;
-    font-size: 11px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .home-hero-left,
   .home-hero-right,
   .home-hero-explore,
-  .home-explore-arrow,
-  .home-holo-dock,
-  .home-holo-pill,
-  .home-holo-enter {
+  .home-explore-arrow {
     transition: none;
   }
 }

@@ -84,15 +84,17 @@ function StudioApp({
     return preloadDestinationStudio();
   }, [onPrepareRouteTransition]);
 
-  const startExploreMode = useCallback(() => {
-    void preloadDestinationStudio();
-  }, []);
-
   useEffect(() => {
     if (!isServicesPage) {
       void preloadHomeLensAssets().catch(() => {});
     }
   }, [isServicesPage]);
+
+  useEffect(() => {
+    if (!isServicesPage && loaded) {
+      void preloadDestinationStudio();
+    }
+  }, [isServicesPage, loaded]);
 
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
@@ -139,7 +141,6 @@ function StudioApp({
         onReady={ready}
         onError={fail}
         onNavigate={navigate}
-        onExploreStart={startExploreMode}
         onTransitionStart={startLensTransition}
         deferReveal={deferLensReveal}
         revealed={!playingIntro || introRevealing}
