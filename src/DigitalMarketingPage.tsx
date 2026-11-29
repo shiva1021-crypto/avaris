@@ -3,8 +3,30 @@ import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import type { StudioRoomId } from './digitalScene/config';
 import type { DigitalSceneController } from './digitalScene';
+import { useStudioWebGL } from './webgl/StudioWebGLProvider';
 import { pages } from './pages';
 import './digital-marketing.css';
+
+type MountDigitalSceneFn = typeof import('./digitalScene').mountDigitalScene;
+
+let cachedMountDigitalScene: MountDigitalSceneFn | null = null;
+let sceneModulePromise: Promise<MountDigitalSceneFn> | null = null;
+
+export function preloadDigitalScene(): Promise<MountDigitalSceneFn> {
+  if (cachedMountDigitalScene) return Promise.resolve(cachedMountDigitalScene);
+  if (!sceneModulePromise) {
+    sceneModulePromise = import('./digitalScene')
+      .then(module => {
+        cachedMountDigitalScene = module.mountDigitalScene;
+        return module.mountDigitalScene;
+      })
+      .catch(error => {
+        sceneModulePromise = null;
+        throw error;
+      });
+  }
+  return sceneModulePromise;
+}
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -182,6 +204,7 @@ export default function DigitalMarketingPage({
   suppressArrivalVeil?: boolean;
   onSceneReady?: () => void;
 }) {
+  const { ensureHost, getHost } = useStudioWebGL();
   const page = useRef<HTMLElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLElement>(null);
@@ -414,17 +437,21 @@ export default function DigitalMarketingPage({
     };
   }, [arriving, status]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const sceneHost = host.current;
     if (!sceneHost) return;
     const controller = new AbortController();
     let cancelled = false;
 
-    import('./digitalScene')
-      .then(({ mountDigitalScene }) => {
-        if (cancelled) return undefined;
-        return mountDigitalScene(sceneHost, controller.signal, initialRoom);
-      })
+    const existingHost = getHost();
+    const mountPromise = existingHost && cachedMountDigitalScene
+      ? cachedMountDigitalScene(sceneHost, controller.signal, existingHost, initialRoom)
+      : Promise.all([ensureHost(), preloadDigitalScene()]).then(([webgl, mountDigitalScene]) => {
+          if (cancelled) return undefined;
+          return mountDigitalScene(sceneHost, controller.signal, webgl, initialRoom);
+        });
+
+    mountPromise
       .then(mounted => {
         if (cancelled || !mounted) return;
         sceneController.current = mounted;
@@ -442,7 +469,7 @@ export default function DigitalMarketingPage({
       sceneController.current = null;
       controller.abort();
     };
-  }, [initialRoom]);
+  }, [ensureHost, getHost, initialRoom]);
 
   const handleNavClick = (event: MouseEvent<HTMLAnchorElement>, path: string) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;

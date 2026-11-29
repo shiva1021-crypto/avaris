@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import type { StudioWebGLController } from '../webgl/types';
 import {
   decodeBlobToImage,
   HOME_LENS_PREVIEW_SOURCES,
@@ -10,7 +10,16 @@ import {
   type PreviewId,
 } from './assets';
 import { homeLensConfig } from './config';
-import { createLiveStudioPortal, type LiveStudioPortal } from './livePortal';
+import {
+  createLiveStudioPortal,
+  PREVIEW_TO_ROOM,
+  type LiveStudioPortal,
+} from './livePortal';
+import {
+  acquireStudioWorld,
+  setDiagnosticLockedDestination,
+  setDiagnosticPreviewRoom,
+} from '../studioWorld/StudioWorldManager';
 
 const BASE_EXPOSURE = 1.18;
 
@@ -83,42 +92,25 @@ export interface HomeLensMountOptions {
 export async function mountHomeLensScene(
   host: HTMLElement,
   signal: AbortSignal,
+  webgl: StudioWebGLController,
   options: HomeLensMountOptions = {},
 ) {
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches;
   const finePointer = matchMedia('(pointer: fine)').matches;
-  const prefersReducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let prefersReducedMotion = webgl.reducedMotion;
   const shouldReveal = !(options.deferReveal && !prefersReducedMotion);
   let disposed = false;
 
-  const canvas = document.createElement('canvas');
-  canvas.className = 'home-lens-canvas';
-  canvas.setAttribute('aria-hidden', 'true');
-  host.prepend(canvas);
-
-  const renderer = new THREE.WebGLRenderer({
-    canvas,
-    alpha: false,
-    antialias: true,
-    powerPreference: 'high-performance',
-  });
-  renderer.setClearColor(0x0a0a0a, 1);
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
-  renderer.shadowMap.enabled = false;
+  const renderer = webgl.renderer;
+  let currentExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
   const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0a0a0a);
 
-  const environment = new RoomEnvironment();
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const environmentTarget = pmrem.fromScene(environment, 0.04);
-  environment.dispose();
-  pmrem.dispose();
+  const environmentTarget = webgl.getSharedRoomEnvironment();
   scene.environment = environmentTarget.texture;
   scene.environmentIntensity = 0.48;
 
@@ -137,9 +129,6 @@ export async function mountHomeLensScene(
   const previewIds = Object.keys(HOME_LENS_PREVIEW_SOURCES) as PreviewId[];
   const { modelBuffer, previewBlobs } = await preloadHomeLensAssets();
   if (signal.aborted) {
-    environmentTarget.dispose();
-    renderer.dispose();
-    canvas.remove();
     throw abortError();
   }
 
@@ -165,9 +154,6 @@ export async function mountHomeLensScene(
   if (signal.aborted) {
     disposeModel(gltf.scene);
     Object.values(previewTextures).forEach(texture => texture.dispose());
-    environmentTarget.dispose();
-    renderer.dispose();
-    canvas.remove();
     throw abortError();
   }
 
@@ -214,9 +200,6 @@ export async function mountHomeLensScene(
   if (!openClip || !closeClip) {
     disposeModel(model);
     Object.values(previewTextures).forEach(texture => texture.dispose());
-    environmentTarget.dispose();
-    renderer.dispose();
-    canvas.remove();
     throw new Error('The animated lens requires Lens_Open and Lens_Close clips.');
   }
 
@@ -344,9 +327,11 @@ export async function mountHomeLensScene(
   rightLight.position.set(6.8, 0.4, 3.6);
   scene.add(ambient, topLight, bottomLight, leftLight, rightLight);
 
+  const studioWorld = acquireStudioWorld(webgl, mobile);
   let livePortal: LiveStudioPortal | undefined;
   let irisCyclePhase = 0;
   let currentCyclePage: PreviewId = 'business-marketing';
+  let lockedPreviewId: PreviewId = 'business-marketing';
   let revealActive = shouldReveal;
   let revealProgress = shouldReveal ? 1 : 0;
   let isTransitioning = false;
@@ -355,14 +340,12 @@ export async function mountHomeLensScene(
   let transitionCompleted = false;
   let transitionTargetPath = '/services/';
 
-  let narrowViewport = mobile;
   let pointerTargetX = 0;
   let pointerTargetY = 0;
   let pointerX = 0;
   let pointerY = 0;
-  let elapsed = 0;
-  let previousFrame = performance.now();
-  let animationFrame = 0;
+  let sceneElapsed = 0;
+  let unregisterScene: (() => void) | undefined;
 
   function onPointerMove(event: PointerEvent) {
     if (!finePointer || prefersReducedMotion || disposed || isTransitioning) return;
@@ -390,7 +373,14 @@ export async function mountHomeLensScene(
     isTransitioning = true;
     transitionCompleted = false;
     transitionProgress = 0;
-    transitionTargetPath = path ?? cyclePaths[currentCyclePage];
+
+    const matchedPreview = path
+      ? CYCLE_ORDER.find(id => cyclePaths[id] === path)
+      : undefined;
+    lockedPreviewId = matchedPreview ?? currentCyclePage;
+    transitionTargetPath = path ?? cyclePaths[lockedPreviewId];
+    setDiagnosticLockedDestination(transitionTargetPath);
+    livePortal?.setRoom(lockedPreviewId);
 
     closeAction.stop();
     openAction.enabled = true;
@@ -398,26 +388,30 @@ export async function mountHomeLensScene(
     openAction.timeScale = prefersReducedMotion ? 4 : 1.45;
     openAction.play();
 
-    const preload = options.onTransitionStart?.(transitionTargetPath);
-    if (preload && typeof (preload as Promise<void>).then === 'function') {
-      transitionPreloadReady = false;
-      Promise.resolve(preload)
-        .catch(() => {})
-        .finally(() => {
-          transitionPreloadReady = true;
-          if (transitionProgress >= 1) finishTransition();
-        });
-    } else {
-      transitionPreloadReady = true;
+    const targetRoomId = PREVIEW_TO_ROOM[lockedPreviewId];
+    const roomReadyTask = studioWorld.ensureRoomReady(targetRoomId);
+    const routePreload = options.onTransitionStart?.(transitionTargetPath);
+    const preloadTasks: Promise<unknown>[] = [roomReadyTask];
+    if (routePreload && typeof (routePreload as Promise<void>).then === 'function') {
+      preloadTasks.push(Promise.resolve(routePreload));
     }
+
+    transitionPreloadReady = false;
+    Promise.all(preloadTasks)
+      .catch(() => {})
+      .finally(() => {
+        transitionPreloadReady = true;
+        if (transitionProgress >= 1) finishTransition();
+      });
   }
 
-  function render(now: number) {
-    animationFrame = 0;
-    if (disposed || document.hidden) return;
-    const delta = Math.min((now - previousFrame) / 1000, 0.05);
-    previousFrame = now;
-    elapsed += delta;
+  function updateScene(delta: number, globalElapsed: number, reducedMotion: boolean) {
+    if (disposed) return;
+    prefersReducedMotion = reducedMotion;
+    sceneElapsed += delta;
+
+    // Advance the shared destination world exactly once per frame.
+    studioWorld.step(webgl.frameIndex, delta, globalElapsed, reducedMotion);
 
     if (finePointer && !prefersReducedMotion && delta > 0) {
       const ease = 1 - Math.exp(-delta * 4.8);
@@ -427,7 +421,7 @@ export async function mountHomeLensScene(
     livePortal?.setPointer(pointerX, pointerY);
 
     if (!isTransitioning && !prefersReducedMotion) {
-      irisCyclePhase = elapsed * 1.45;
+      irisCyclePhase = sceneElapsed * 1.45;
       const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
       const easedIris = cycle * cycle * (3 - 2 * cycle);
       openAction.paused = true;
@@ -435,6 +429,7 @@ export async function mountHomeLensScene(
 
       const cycleIndex = Math.floor(irisCyclePhase / (Math.PI * 2)) % CYCLE_ORDER.length;
       currentCyclePage = CYCLE_ORDER[cycleIndex];
+      setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
       const portalAlpha = easedIris > 0.035 ? Math.min(1, (easedIris - 0.035) / 0.14) : 0;
       previewMaterial.uniforms.previewOpacity.value = portalAlpha;
       previewDisc.visible = portalAlpha > 0.005;
@@ -442,13 +437,14 @@ export async function mountHomeLensScene(
       if (portalAlpha > 0.005) {
         if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
           livePortal.setRoom(currentCyclePage);
-          livePortal.updateAndRender(delta, now / 1000);
+          livePortal.renderPortal(delta, globalElapsed);
           previewMaterial.uniforms.previewMap.value = livePortal.texture;
         } else {
           previewMaterial.uniforms.previewMap.value = previewTextures[currentCyclePage];
         }
       }
     } else if (!isTransitioning && prefersReducedMotion) {
+      setDiagnosticPreviewRoom('marketing');
       previewMaterial.uniforms.previewOpacity.value = 0.92;
       previewMaterial.uniforms.previewMap.value = livePortal?.isReady()
         ? livePortal.texture
@@ -462,14 +458,14 @@ export async function mountHomeLensScene(
       ? (() => {
           revealProgress = Math.min(1, revealProgress + delta / 0.85);
           const er = 1 - Math.pow(1 - revealProgress, 3);
-          renderer.toneMappingExposure = 0.28 + (BASE_EXPOSURE - 0.28) * er;
+          currentExposure = 0.28 + (BASE_EXPOSURE - 0.28) * er;
           return 0.96 + 0.04 * er;
         })()
       : 1;
 
-    const idleYaw = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.55) * 0.055;
-    const idlePitch = prefersReducedMotion ? 0 : Math.cos(elapsed * 0.42) * 0.032;
-    const idleFloatY = prefersReducedMotion ? 0 : Math.sin(elapsed * 0.82) * 0.038;
+    const idleYaw = prefersReducedMotion ? 0 : Math.sin(sceneElapsed * 0.55) * 0.055;
+    const idlePitch = prefersReducedMotion ? 0 : Math.cos(sceneElapsed * 0.42) * 0.032;
+    const idleFloatY = prefersReducedMotion ? 0 : Math.sin(sceneElapsed * 0.82) * 0.038;
 
     lensHolder.scale.setScalar(baseScale * revealMult);
     lensHolder.position.set(0, baseLensY + idleFloatY, baseLensZ);
@@ -491,10 +487,12 @@ export async function mountHomeLensScene(
       previewMaterial.uniforms.previewOpacity.value = 1;
       previewMaterial.uniforms.detailZoom.value = Math.min(1, eased / 0.65);
       previewMaterial.uniforms.previewZoom.value = 1 + 0.18 * eased;
-      if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
-        livePortal.setRoom(currentCyclePage);
-        livePortal.updateAndRender(delta, now / 1000, true);
+      if (livePortal?.isReady() && livePortal.hasRoomReady(lockedPreviewId)) {
+        livePortal.setRoom(lockedPreviewId);
+        livePortal.renderPortal(delta, globalElapsed, true);
         previewMaterial.uniforms.previewMap.value = livePortal.texture;
+      } else {
+        previewMaterial.uniforms.previewMap.value = previewTextures[lockedPreviewId];
       }
 
       camera.position.set(
@@ -504,15 +502,6 @@ export async function mountHomeLensScene(
       );
       camera.lookAt(0, THREE.MathUtils.lerp(heroCamLook.y, baseLensY, eased), baseLensZ);
 
-      if (transitionPreloadReady && transitionProgress > 0.42) {
-        const handoffLinear = Math.min(1, (transitionProgress - 0.42) / 0.58);
-        const handoff = handoffLinear * handoffLinear * (3 - 2 * handoffLinear);
-        const homePage = host.closest('.homepage');
-        if (homePage instanceof HTMLElement) {
-          homePage.style.setProperty('--home-handoff', String(handoff));
-        }
-      }
-
       if (transitionProgress >= 1 && transitionPreloadReady) {
         finishTransition();
       }
@@ -520,23 +509,17 @@ export async function mountHomeLensScene(
       camera.position.copy(heroCamPos);
       camera.lookAt(heroCamLook);
     }
-
-    renderer.render(scene, camera);
-    if (!prefersReducedMotion && !disposed && !document.hidden) {
-      animationFrame = requestAnimationFrame(render);
-    }
   }
 
-  function onVisibilityChange() {
-    if (document.hidden) {
-      if (animationFrame) {
-        cancelAnimationFrame(animationFrame);
-        animationFrame = 0;
-      }
-    } else if (!disposed && !prefersReducedMotion && !animationFrame) {
-      previousFrame = performance.now();
-      animationFrame = requestAnimationFrame(render);
-    }
+  function renderScene(activeRenderer: THREE.WebGLRenderer) {
+    if (disposed) return;
+    activeRenderer.setClearColor(0x0a0a0a, 1);
+    activeRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    activeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+    activeRenderer.toneMappingExposure = currentExposure;
+    activeRenderer.autoClear = true;
+    activeRenderer.shadowMap.enabled = false;
+    activeRenderer.render(scene, camera);
   }
 
   function reveal() {
@@ -545,17 +528,13 @@ export async function mountHomeLensScene(
     if (prefersReducedMotion) {
       revealProgress = 1;
       lensHolder.scale.setScalar(baseScale);
-      renderer.toneMappingExposure = BASE_EXPOSURE;
-      renderer.render(scene, camera);
+      currentExposure = BASE_EXPOSURE;
+      webgl.renderImmediate('home');
     }
   }
 
-  function fit() {
+  function resizeScene(width: number, height: number) {
     if (disposed) return;
-    const bounds = host.getBoundingClientRect();
-    const width = Math.max(1, Math.round(bounds.width));
-    const height = Math.max(1, Math.round(bounds.height));
-    narrowViewport = width < 768 || mobile;
     const portraitFrame = width < 768;
     camera.fov = portraitFrame ? 42 : 40;
     camera.aspect = width / height;
@@ -587,23 +566,16 @@ export async function mountHomeLensScene(
       camera.position.copy(heroCamPos);
       camera.lookAt(heroCamLook);
     }
-
-    const dprCap = narrowViewport ? 2 : 1.75;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
-    renderer.setSize(width, height, false);
-    renderer.render(scene, camera);
   }
 
-  function dispose() {
+  function disposeResources() {
     if (disposed) return;
     disposed = true;
-    resizeObserver.disconnect();
-    document.removeEventListener('visibilitychange', onVisibilityChange);
+    setDiagnosticLockedDestination(null);
     if (finePointer) {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
     }
-    if (animationFrame) cancelAnimationFrame(animationFrame);
     signal.removeEventListener('abort', dispose);
     disposeModel(model);
     mixer.stopAllAction();
@@ -612,52 +584,80 @@ export async function mountHomeLensScene(
     livePortal?.dispose();
     previewGeometry.dispose();
     previewMaterial.dispose();
+    scene.environment = null;
     scene.clear();
-    environmentTarget.dispose();
-    renderer.dispose();
-    renderer.forceContextLoss();
-    const homePage = host.closest('.homepage');
-    if (homePage instanceof HTMLElement) {
-      homePage.style.removeProperty('--home-handoff');
+  }
+
+  function dispose() {
+    if (unregisterScene) {
+      const release = unregisterScene;
+      unregisterScene = undefined;
+      release();
+    } else {
+      disposeResources();
     }
-    canvas.remove();
   }
 
   reportHomeLensStage('compiling', 0.94);
   try {
-    livePortal = await createLiveStudioPortal(renderer, environmentTarget.texture, mobile, signal);
+    livePortal = await createLiveStudioPortal(webgl, studioWorld, mobile, signal);
     livePortal.setRoom('business-marketing');
-    livePortal.updateAndRender(0, 0, true);
+    livePortal.renderPortal(0, webgl.elapsed, true);
+    if (prefersReducedMotion) {
+      previewMaterial.uniforms.previewMap.value = livePortal.texture;
+      previewMaterial.uniforms.previewOpacity.value = 0.92;
+      previewDisc.visible = true;
+    }
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
-      dispose();
+      disposeResources();
       throw error;
     }
     console.warn('Live water-drop portal unavailable; falling back to static preview.', error);
   }
   if (signal.aborted) {
-    dispose();
+    disposeResources();
     throw abortError();
   }
   Object.values(previewTextures).forEach(texture => renderer.initTexture(texture));
   await renderer.compileAsync(scene, camera);
   if (signal.aborted) {
-    dispose();
+    disposeResources();
     throw abortError();
   }
 
-  const resizeObserver = new ResizeObserver(fit);
   signal.addEventListener('abort', dispose, { once: true });
-  document.addEventListener('visibilitychange', onVisibilityChange);
   if (finePointer) {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
   }
-  resizeObserver.observe(host);
-  fit();
-  if (!prefersReducedMotion) {
-    animationFrame = requestAnimationFrame(render);
-  }
+
+  unregisterScene = webgl.registerScene({
+    id: 'home',
+    hostElement: host,
+    canvasClassName: 'home-lens-canvas',
+    dprCap: narrow => (narrow ? 2 : 1.75),
+    resize: resizeScene,
+    update: updateScene,
+    render: renderScene,
+    onMotionChange: nextReducedMotion => {
+      prefersReducedMotion = nextReducedMotion;
+      if (nextReducedMotion) {
+        pointerX = 0;
+        pointerY = 0;
+        camera.position.copy(heroCamPos);
+        camera.lookAt(heroCamLook);
+      }
+    },
+    onContextRestored: restoredRenderer => {
+      scene.environment = webgl.getSharedRoomEnvironment().texture;
+      Object.values(previewTextures).forEach(texture => restoredRenderer.initTexture(texture));
+    },
+    dispose: () => {
+      disposeResources();
+    },
+  });
+  webgl.activateScene('home');
   warmBackgroundStudioAssets();
   reportHomeLensStage('ready', 1);
 

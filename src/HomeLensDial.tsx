@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useStudioWebGL } from './webgl/StudioWebGLProvider';
 import './homeLens/home-lens.css';
 
 interface HomeLensSceneHandle {
@@ -22,6 +23,7 @@ export default function HomeLensDial({
   deferReveal?: boolean;
   revealed?: boolean;
 }) {
+  const { ensureHost } = useStudioWebGL();
   const host = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HomeLensSceneHandle | undefined>(undefined);
   const revealedRef = useRef(revealed);
@@ -43,9 +45,9 @@ export default function HomeLensDial({
     if (!host.current) return;
     const controller = new AbortController();
     let mountedScene: HomeLensSceneHandle | undefined;
-    import('./homeLens/scene')
-      .then(module =>
-        module.mountHomeLensScene(host.current!, controller.signal, {
+    Promise.all([ensureHost(), import('./homeLens/scene')])
+      .then(([webgl, module]) =>
+        module.mountHomeLensScene(host.current!, controller.signal, webgl, {
           deferReveal,
           onNavigate: path => onNavigateRef.current?.(path),
           onTransitionStart: path => {
@@ -109,7 +111,7 @@ export default function HomeLensDial({
         type="button"
         className="home-hero-explore"
         disabled={transitioning}
-        onClick={() => sceneRef.current?.explore('/services/')}
+        onClick={() => sceneRef.current?.explore()}
       >
         <span className="home-explore-dot" aria-hidden="true" />
         <span>Explore</span>

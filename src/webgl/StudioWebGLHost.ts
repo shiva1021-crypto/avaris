@@ -1,0 +1,405 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import type {
+  StudioWebGLContextStats,
+  StudioWebGLController,
+  StudioWebGLSceneId,
+  StudioWebGLSceneRegistration,
+} from './types';
+
+export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLController {
+  const mobileMedia = matchMedia('(max-width: 767px), (pointer: coarse)');
+  const motionMedia = matchMedia('(prefers-reduced-motion: reduce)');
+  let reducedMotion = motionMedia.matches;
+  let disposed = false;
+  let contextLost = false;
+
+  const canvas = document.createElement('canvas');
+  canvas.dataset.engine = 'three.js r182 · MYBI persistent';
+  canvas.setAttribute('aria-hidden', 'true');
+  parkElement.appendChild(canvas);
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    alpha: false,
+    antialias: true,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false,
+  });
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.autoClear = true;
+
+  let rendererCreations = 1;
+  let rendererDisposals = 0;
+  let contextLosses = 0;
+  let contextRestores = 0;
+
+  let sharedRoomEnv: THREE.WebGLRenderTarget | null = null;
+  const trackedRenderTargets = new Set<THREE.WebGLRenderTarget>();
+  const cleanupCallbacks = new Set<() => void>();
+  const contextRestoreListeners = new Set<(renderer: THREE.WebGLRenderer) => void>();
+  const scenes = new Map<StudioWebGLSceneId, StudioWebGLSceneRegistration>();
+  let activeSceneId: StudioWebGLSceneId | null = null;
+
+  let animationFrame = 0;
+  let lastFrameTime = performance.now();
+  let elapsed = 0;
+  let frameIndex = 0;
+  let cssWidth = 1;
+  let cssHeight = 1;
+
+  const resizeObserver = new ResizeObserver(() => {
+    resizeActiveScene();
+  });
+
+  function updateCanvasTelemetry() {
+    canvas.dataset.rendererCreations = String(rendererCreations);
+    canvas.dataset.rendererDisposals = String(rendererDisposals);
+    canvas.dataset.activeScene = activeSceneId ?? 'parked';
+  }
+  updateCanvasTelemetry();
+
+  function stopLoop() {
+    if (!animationFrame) return;
+    cancelAnimationFrame(animationFrame);
+    animationFrame = 0;
+  }
+
+  function scheduleNextFrame() {
+    if (disposed || contextLost || reducedMotion || document.hidden || animationFrame || !activeSceneId) {
+      return;
+    }
+    animationFrame = requestAnimationFrame(tick);
+  }
+
+  function startLoop() {
+    if (disposed || contextLost || reducedMotion || document.hidden || animationFrame || !activeSceneId) {
+      return;
+    }
+    lastFrameTime = performance.now();
+    scheduleNextFrame();
+  }
+
+  function resetRendererState() {
+    if (disposed || contextLost) return;
+    renderer.setRenderTarget(null);
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, cssWidth, cssHeight);
+    renderer.autoClear = true;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  }
+
+  function getSharedRoomEnvironment(): THREE.WebGLRenderTarget {
+    if (!sharedRoomEnv) {
+      const roomEnv = new RoomEnvironment();
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      sharedRoomEnv = pmrem.fromScene(roomEnv, 0.04);
+      roomEnv.dispose();
+      pmrem.dispose();
+    }
+    return sharedRoomEnv;
+  }
+
+  function resizeActiveScene() {
+    if (disposed || !activeSceneId) return;
+    const activeScene = scenes.get(activeSceneId);
+    if (!activeScene) return;
+
+    const bounds = activeScene.hostElement.getBoundingClientRect();
+    const width = Math.max(1, Math.round(bounds.width));
+    const height = Math.max(1, Math.round(bounds.height));
+    const narrow = width < 768 || mobileMedia.matches;
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, activeScene.dprCap(narrow));
+
+    cssWidth = width;
+    cssHeight = height;
+
+    if (!contextLost) {
+      resetRendererState();
+      renderer.setPixelRatio(pixelRatio);
+      renderer.setSize(width, height, false);
+    }
+
+    activeScene.resize(width, height, pixelRatio);
+
+    if (!contextLost && !document.hidden && (reducedMotion || !animationFrame)) {
+      renderFrame(0, false);
+    }
+  }
+
+  function renderFrame(delta: number, advanceUpdate: boolean) {
+    if (disposed || contextLost || !activeSceneId) return;
+    const activeScene = scenes.get(activeSceneId);
+    if (!activeScene) return;
+
+    if (advanceUpdate) {
+      activeScene.update(delta, elapsed, reducedMotion);
+    }
+
+    resetRendererState();
+    activeScene.render(renderer, elapsed);
+  }
+
+  function tick(now: number) {
+    animationFrame = 0;
+    if (disposed || contextLost || reducedMotion || document.hidden || !activeSceneId) return;
+
+    const delta = Math.min(Math.max(0, (now - lastFrameTime) / 1000), 0.05);
+    lastFrameTime = now;
+    elapsed += delta;
+    frameIndex += 1;
+
+    renderFrame(delta, true);
+    scheduleNextFrame();
+  }
+
+  function mountCanvasToScene(scene: StudioWebGLSceneRegistration | null) {
+    resizeObserver.disconnect();
+    if (!scene) {
+      canvas.removeAttribute('style');
+      canvas.className = '';
+      if (canvas.parentElement !== parkElement) {
+        parkElement.appendChild(canvas);
+      }
+      return;
+    }
+
+    canvas.removeAttribute('style');
+    canvas.className = scene.canvasClassName;
+    if (canvas.parentElement !== scene.hostElement) {
+      scene.hostElement.prepend(canvas);
+    }
+    resizeObserver.observe(scene.hostElement);
+  }
+
+  function activateScene(id: StudioWebGLSceneId | null) {
+    if (disposed) return;
+    if (id !== null && !scenes.has(id)) return;
+
+    activeSceneId = id;
+    updateCanvasTelemetry();
+
+    if (!activeSceneId) {
+      stopLoop();
+      mountCanvasToScene(null);
+      return;
+    }
+
+    const activeScene = scenes.get(activeSceneId)!;
+    mountCanvasToScene(activeScene);
+    resizeActiveScene();
+    if (!reducedMotion && !document.hidden) {
+      renderFrame(0, false);
+      startLoop();
+    } else {
+      stopLoop();
+      renderFrame(0, false);
+    }
+  }
+
+  function registerScene(scene: StudioWebGLSceneRegistration): () => void {
+    if (disposed) {
+      scene.dispose(false);
+      return () => {};
+    }
+
+    const previous = scenes.get(scene.id);
+    if (previous && previous !== scene) {
+      if (activeSceneId === scene.id) {
+        activeSceneId = null;
+        mountCanvasToScene(null);
+      }
+      previous.dispose(true);
+      scenes.delete(scene.id);
+    }
+
+    scenes.set(scene.id, scene);
+    if (activeSceneId === scene.id) {
+      mountCanvasToScene(scene);
+      resizeActiveScene();
+    }
+
+    return () => {
+      const current = scenes.get(scene.id);
+      if (current !== scene) return;
+      scenes.delete(scene.id);
+      if (activeSceneId === scene.id) {
+        activeSceneId = null;
+        updateCanvasTelemetry();
+        stopLoop();
+        mountCanvasToScene(null);
+      }
+      scene.dispose(!disposed);
+    };
+  }
+
+  function renderImmediate(id?: StudioWebGLSceneId) {
+    if (disposed || contextLost) return;
+    const targetId = id ?? activeSceneId;
+    if (!targetId || targetId !== activeSceneId) return;
+    renderFrame(0, false);
+  }
+
+  function requestResize(id?: StudioWebGLSceneId) {
+    if (disposed) return;
+    if (id && id !== activeSceneId) return;
+    resizeActiveScene();
+  }
+
+  function trackRenderTarget(target: THREE.WebGLRenderTarget): () => void {
+    trackedRenderTargets.add(target);
+    return () => {
+      trackedRenderTargets.delete(target);
+    };
+  }
+
+  function registerCleanup(cleanup: () => void): () => void {
+    cleanupCallbacks.add(cleanup);
+    return () => {
+      cleanupCallbacks.delete(cleanup);
+    };
+  }
+
+  function registerContextRestore(listener: (renderer: THREE.WebGLRenderer) => void): () => void {
+    contextRestoreListeners.add(listener);
+    return () => {
+      contextRestoreListeners.delete(listener);
+    };
+  }
+
+  function onVisibilityChange() {
+    if (disposed) return;
+    const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
+    activeScene?.onVisibilityChange?.(document.hidden);
+
+    if (document.hidden) {
+      stopLoop();
+    } else if (reducedMotion) {
+      renderFrame(0, false);
+    } else {
+      startLoop();
+    }
+  }
+
+  function onMotionChange() {
+    if (disposed) return;
+    reducedMotion = motionMedia.matches;
+    const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
+    activeScene?.onMotionChange?.(reducedMotion);
+
+    if (reducedMotion) {
+      stopLoop();
+      renderFrame(0, false);
+    } else {
+      startLoop();
+    }
+  }
+
+  function onContextLost(event: Event) {
+    event.preventDefault();
+    contextLost = true;
+    contextLosses += 1;
+    stopLoop();
+    sharedRoomEnv?.dispose();
+    sharedRoomEnv = null;
+  }
+
+  function onContextRestored() {
+    if (disposed) return;
+    contextLost = false;
+    contextRestores += 1;
+    resetRendererState();
+    contextRestoreListeners.forEach(listener => listener(renderer));
+    const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
+    activeScene?.onContextRestored?.(renderer);
+    resizeActiveScene();
+    startLoop();
+  }
+
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  motionMedia.addEventListener('change', onMotionChange);
+  canvas.addEventListener('webglcontextlost', onContextLost);
+  canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+  function getStats(): StudioWebGLContextStats {
+    return {
+      rendererCreations,
+      rendererDisposals,
+      contextLosses,
+      contextRestores,
+      activeSceneId,
+      registeredScenes: Array.from(scenes.keys()),
+      trackedRenderTargets: trackedRenderTargets.size,
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    activeSceneId = null;
+    stopLoop();
+    resizeObserver.disconnect();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    motionMedia.removeEventListener('change', onMotionChange);
+    canvas.removeEventListener('webglcontextlost', onContextLost);
+    canvas.removeEventListener('webglcontextrestored', onContextRestored);
+
+    scenes.forEach(scene => {
+      try {
+        scene.dispose(false);
+      } catch {
+        // Ignore cleanup errors during host shutdown.
+      }
+    });
+    scenes.clear();
+
+    cleanupCallbacks.forEach(cleanup => {
+      try {
+        cleanup();
+      } catch {
+        // Ignore cleanup errors during host shutdown.
+      }
+    });
+    cleanupCallbacks.clear();
+    contextRestoreListeners.clear();
+
+    trackedRenderTargets.forEach(target => target.dispose());
+    trackedRenderTargets.clear();
+
+    sharedRoomEnv?.dispose();
+    sharedRoomEnv = null;
+
+    rendererDisposals += 1;
+    updateCanvasTelemetry();
+    renderer.dispose();
+    renderer.forceContextLoss();
+    canvas.remove();
+  }
+
+  return {
+    canvas,
+    renderer,
+    get reducedMotion() {
+      return reducedMotion;
+    },
+    get elapsed() {
+      return elapsed;
+    },
+    get frameIndex() {
+      return frameIndex;
+    },
+    registerScene,
+    activateScene,
+    renderImmediate,
+    requestResize,
+    getSharedRoomEnvironment,
+    trackRenderTarget,
+    registerCleanup,
+    registerContextRestore,
+    resetRendererState,
+    getStats,
+    dispose,
+  };
+}
