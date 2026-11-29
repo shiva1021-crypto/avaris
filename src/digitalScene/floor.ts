@@ -74,8 +74,8 @@ export function createFloor(mobile: boolean): FloorHandle {
   const glowMaterial = new THREE.ShaderMaterial({
     name: 'StudioFloorGlow',
     uniforms: {
-      uColor: { value: new THREE.Color(0x8a1f3b) },
-      uRingColor: { value: new THREE.Color(0xffe0dc) },
+      uColor: { value: new THREE.Color(0x536878) },
+      uRingColor: { value: new THREE.Color(0xe5e4e2) },
       uOpacity: { value: mobile ? 0.42 : 0.38 },
     },
     vertexShader: floorGlowVertexShader,

@@ -45,10 +45,10 @@ export default function StudioAtmosphere({ reducedMotion, fullBackdrop = false }
     <svg ref={svg} className="studio-curtains" viewBox="0 0 1672 941" preserveAspectRatio="none">
       <defs>
         <linearGradient id="fabric-right" x1="1340" y1="380" x2="1390" y2="790" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#56142b" stopOpacity=".7" /><stop offset=".46" stopColor="#240d1a" stopOpacity=".83" /><stop offset="1" stopColor="#090c11" stopOpacity="0" />
+          <stop stopColor="#263340" stopOpacity=".7" /><stop offset=".46" stopColor="#141a22" stopOpacity=".83" /><stop offset="1" stopColor="#090c11" stopOpacity="0" />
         </linearGradient>
         <linearGradient id="edge-right" x1="-30" y1="628" x2="1672" y2="300" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#993855" stopOpacity={fullBackdrop ? 0 : .68} /><stop offset=".4" stopColor="#95304b" stopOpacity=".3" /><stop offset=".83" stopColor="#c34c6b" stopOpacity=".8" /><stop offset="1" stopColor="#71223a" stopOpacity=".65" />
+          <stop stopColor="#536878" stopOpacity={fullBackdrop ? 0 : .68} /><stop offset=".4" stopColor="#647888" stopOpacity=".3" /><stop offset=".83" stopColor="#8fa3b4" stopOpacity=".8" /><stop offset="1" stopColor="#415260" stopOpacity=".65" />
         </linearGradient>
         <filter id="fabric-glow" x="-35%" y="-60%" width="170%" height="220%" colorInterpolationFilters="sRGB"><feGaussianBlur stdDeviation="22" /></filter>
         <filter id="fabric-edge" x="-10%" y="-20%" width="120%" height="140%"><feGaussianBlur stdDeviation=".7" /></filter>

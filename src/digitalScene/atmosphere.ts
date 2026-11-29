@@ -104,11 +104,11 @@ const cycloramaFragmentShader = `
 
     // Gentle vertical fade into deep obsidian at ceiling and horizon
     float vertical = smoothstep(0.0, 0.25, vUv.y) * (1.0 - smoothstep(0.55, 0.96, vUv.y));
-    // Soft burgundy & slate studio wash around the room
+    // Soft slate & onyx studio wash around the room
     float roomWash = 0.5 + 0.5 * sin(angle * 2.0 - 0.7);
     vec3 slate = vec3(0.032, 0.042, 0.056);
-    vec3 burgundy = vec3(0.068, 0.016, 0.032);
-    vec3 col = mix(slate, burgundy, roomWash * 0.58) * (0.42 + 0.58 * drape);
+    vec3 deepSlate = vec3(0.046, 0.058, 0.072);
+    vec3 col = mix(slate, deepSlate, roomWash * 0.58) * (0.42 + 0.58 * drape);
     float alpha = vertical * (0.28 + 0.22 * drape);
     gl_FragColor = vec4(col, alpha);
   }
@@ -153,7 +153,7 @@ export function createAtmosphere(mobile: boolean): AtmosphereHandle {
     const bx = hubX + Math.sin(theta) * dist;
     const bz = hubZ - Math.cos(theta) * dist;
     const by = 0.65 + random() * 2.3;
-    const tint = random() > 0.42 ? 0x6f8496 : 0x8f2c47;
+    const tint = random() > 0.42 ? 0x6f8496 : 0x9bb0c1;
     const baseOpacity = (mobile ? 0.065 : 0.085) + random() * 0.045;
 
     const mat = new THREE.SpriteMaterial({
@@ -203,7 +203,7 @@ export function createAtmosphere(mobile: boolean): AtmosphereHandle {
   const dustTexture = createDustTexture();
   textures.add(dustTexture);
   const dustMat = new THREE.PointsMaterial({
-    color: 0xf1d9d3,
+    color: 0xe5e4e2,
     map: dustTexture,
     size: 0.024,
     sizeAttenuation: true,

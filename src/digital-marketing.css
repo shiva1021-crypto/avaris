@@ -284,7 +284,7 @@ body:has(.digital-marketing-page) {
   height: auto;
   filter:
     drop-shadow(0 28px 28px rgba(0, 0, 0, .52))
-    drop-shadow(0 0 22px rgba(123, 29, 54, .2));
+    drop-shadow(0 0 22px rgba(83, 104, 120, .22));
   user-select: none;
 }
 
@@ -296,7 +296,7 @@ body:has(.digital-marketing-page) {
   height: 5.5%;
   transform: translateX(-50%);
   border-radius: 50%;
-  background: radial-gradient(ellipse, rgba(0, 0, 0, .68), rgba(123, 29, 54, .16) 42%, transparent 72%);
+  background: radial-gradient(ellipse, rgba(0, 0, 0, .68), rgba(83, 104, 120, .18) 42%, transparent 72%);
   filter: blur(11px);
 }
 
@@ -456,7 +456,7 @@ body:has(.digital-marketing-page) {
   gap: 4px;
   min-height: 44px;
   padding: 12px 20px;
-  border: 1px solid rgba(155, 41, 70, .65);
+  border: 1px solid rgba(143, 163, 180, .55);
   border-radius: 14px;
   background: rgba(11, 13, 18, .78);
   backdrop-filter: blur(12px);
@@ -746,10 +746,10 @@ body:has(.digital-marketing-page) {
 
 .studio-room-switch:hover,
 .studio-room-switch:focus-visible {
-  border-color: #df5c7c;
-  background: rgba(34, 14, 22, .86);
+  border-color: #9bb4c8;
+  background: rgba(18, 24, 32, .86);
   transform: translateY(-2px);
-  box-shadow: 0 22px 48px rgba(0, 0, 0, .65), 0 0 24px rgba(155, 41, 70, .28);
+  box-shadow: 0 22px 48px rgba(0, 0, 0, .65), 0 0 24px rgba(83, 104, 120, .28);
 }
 
 .studio-room-switch:disabled {
@@ -761,7 +761,7 @@ body:has(.digital-marketing-page) {
 .studio-room-switch-meta {
   font: 500 10px/1.2 ui-monospace, 'DM Sans', monospace;
   letter-spacing: .16em;
-  color: #d98299;
+  color: #8fa3b4;
   text-transform: uppercase;
 }
 
@@ -778,7 +778,7 @@ body:has(.digital-marketing-page) {
 }
 
 .studio-room-switch-arrow {
-  color: #e6a9bf;
+  color: #b4c4d1;
   transition: transform .28s ease;
 }
 

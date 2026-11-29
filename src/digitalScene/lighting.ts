@@ -53,7 +53,7 @@ export function createLighting(scene: THREE.Scene, renderer: THREE.WebGLRenderer
   const { lighting } = digitalSceneConfig;
   const room = new RoomEnvironment();
   reflectionPanel(room, new THREE.Vector3(-3.4, 3.6, 2.2), 6, 2.8, 7, 0xb9cbdc);
-  reflectionPanel(room, new THREE.Vector3(3.1, 2.2, -2.8), 3.6, 1.8, 4, 0x9b2946);
+  reflectionPanel(room, new THREE.Vector3(3.1, 2.2, -2.8), 3.6, 1.8, 4, 0x536878);
   reflectionPanel(room, new THREE.Vector3(-2.8, 1.1, -1.6), 2.6, 2, 2.5, 0xe5e4e2);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -63,12 +63,12 @@ export function createLighting(scene: THREE.Scene, renderer: THREE.WebGLRenderer
   scene.environment = environment.texture;
   scene.environmentIntensity = lighting.environment;
 
-  // A soft burgundy bloom sits behind the globe. It is the only "atmosphere"
-  // element in this phase and gives the scene its low, warm centre of gravity.
+  // A soft slate bloom sits behind the globe. It is the only "atmosphere"
+  // element in this phase and gives the scene its cool centre of gravity.
   const glowTexture = createGlowTexture();
   const glowMaterial = new THREE.SpriteMaterial({
     map: glowTexture,
-    color: 0x8f2440,
+    color: 0x536878,
     transparent: true,
     opacity: mobile ? 0.46 : 0.54,
     blending: THREE.AdditiveBlending,
@@ -99,18 +99,18 @@ export function createLighting(scene: THREE.Scene, renderer: THREE.WebGLRenderer
 
   // The alabaster rim does most of the figure reading: it grazes the shoulders,
   // head and the right side of the body without flattening the silhouette.
-  const rim = new THREE.DirectionalLight(0xf0dfd9, lighting.rim);
+  const rim = new THREE.DirectionalLight(0xe5e4e2, lighting.rim);
   rim.position.set(2.4, 2.8, -3.6);
   rim.target.position.set(0, 1.35, 0);
 
-  const burgundy = new THREE.PointLight(0x9b2946, lighting.burgundy, 12, 2);
-  burgundy.position.set(2.4, 1.5, -2.4);
+  const slateAccent = new THREE.PointLight(0x6e8598, lighting.slateAccent, 12, 2);
+  slateAccent.position.set(2.4, 1.5, -2.4);
 
-  const accent = new THREE.PointLight(0x7b1d36, lighting.accent, 9, 2);
+  const accent = new THREE.PointLight(0x3a4a58, lighting.accent, 9, 2);
   accent.position.set(-2.2, 0.7, -2.6);
 
   const fill = new THREE.HemisphereLight(0x2b3d49, 0x020304, lighting.fill);
-  const lights = [key, key.target, rim, rim.target, burgundy, accent, fill];
+  const lights = [key, key.target, rim, rim.target, slateAccent, accent, fill];
   for (const light of lights) scene.add(light);
 
   let disposed = false;

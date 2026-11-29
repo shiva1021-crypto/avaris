@@ -33,12 +33,12 @@ const ROOM_META: Record<StudioRoomId, {
   'brand-films': {
     path: '/brand-films/',
     pageTitle: 'Shop & Brand Films — MYBI Digital',
-    ariaReady: 'A cinematic product studio with four floating campaign screens and a sculptural camera lens wrapped in burgundy and rose-gold metal above an illuminated stage.',
+    ariaReady: 'A cinematic product studio with four floating campaign screens and a sculptural camera lens wrapped in slate and brushed metal above an illuminated stage.',
   },
   'weddings-events': {
     path: '/weddings-events/',
     pageTitle: 'Weddings & Events — MYBI Digital',
-    ariaReady: 'An empty cinematic studio room with a reflective floor, soft smoke, burgundy accents, and focused event-film lighting.',
+    ariaReady: 'An empty cinematic studio room with a reflective floor, soft smoke, slate accents, and focused event-film lighting.',
   },
   work: {
     path: '/work/',
@@ -48,7 +48,7 @@ const ROOM_META: Record<StudioRoomId, {
   about: {
     path: '/about/',
     pageTitle: 'About — MYBI Digital',
-    ariaReady: 'An empty cinematic studio room with a reflective floor, subtle particles, smoke, and warm burgundy lighting.',
+    ariaReady: 'An empty cinematic studio room with a reflective floor, subtle particles, smoke, and cool slate lighting.',
   },
 };
 

@@ -456,10 +456,10 @@ export async function mountHomeLensScene(
         float distanceFromCenter = length(centered) * 2.0;
         float vignette = mix(1.0, smoothstep(1.04, 0.26, distanceFromCenter), vignetteStrength);
         vec3 image = texture2D(previewMap, movingUv).rgb;
-        vec3 cool = vec3(0.84, 0.92, 1.0);
-        vec3 burgundy = vec3(0.68, 0.24, 0.36);
+        vec3 cool = vec3(0.84, 0.90, 0.96);
+        vec3 warmSilver = vec3(0.92, 0.93, 0.95);
         float sideMix = smoothstep(0.12, 0.92, vUv.x);
-        vec3 coating = mix(cool, burgundy, sideMix);
+        vec3 coating = mix(cool, warmSilver, sideMix);
         image = mix(image, image * coating, 0.14);
         image *= exposure * (0.64 + vignette * 0.36);
         gl_FragColor = vec4(image, previewOpacity);
@@ -517,10 +517,10 @@ export async function mountHomeLensScene(
         float edge = smoothstep(0.18, 0.72, length(p) * 2.0);
         float leftSweep = smoothstep(0.58, 0.02, vUv.x) * smoothstep(0.02, 0.50, vUv.y);
         float rightSweep = smoothstep(0.42, 0.98, vUv.x) * smoothstep(0.95, 0.34, vUv.y);
-        vec3 blue = vec3(0.10, 0.52, 0.84) * leftSweep;
-        vec3 wine = vec3(0.62, 0.04, 0.22) * rightSweep;
-        float alpha = (leftSweep + rightSweep) * edge * 0.10;
-        gl_FragColor = vec4(blue + wine, alpha);
+        vec3 blue = vec3(0.14, 0.42, 0.68) * leftSweep;
+        vec3 silverSweep = vec3(0.54, 0.64, 0.74) * rightSweep;
+        float alpha = (leftSweep + rightSweep) * edge * 0.08;
+        gl_FragColor = vec4(blue + silverSweep, alpha);
       }
     `,
     toneMapped: false,
@@ -551,7 +551,7 @@ export async function mountHomeLensScene(
   const quadrantArc = Math.PI * 0.5;
   const sectorGap = quadrantArc * 0.08;
   const labelAlabaster = new THREE.Color(0xdad9d6);
-  const labelActiveTint = new THREE.Color(0xf4dce2);
+  const labelActiveTint = new THREE.Color(0xffffff);
 
   segmentSpecs.forEach(({ id, lines, centerAngle }) => {
     const button = navButtons.get(id);
@@ -603,7 +603,7 @@ export async function mountHomeLensScene(
     );
     accentGeometry.rotateZ(centerAngle - quadrantArc * 0.28);
     const accentMaterial = new THREE.MeshBasicMaterial({
-      color: 0x9b2946,
+      color: 0xe5e4e2,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -627,11 +627,11 @@ export async function mountHomeLensScene(
   key.position.set(-4.8, 6.2, 7.2);
   const coolRim = new THREE.DirectionalLight(0x7892a3, 1.35);
   coolRim.position.set(5.2, 1.8, 4.8);
-  const burgundyRim = new THREE.PointLight(0x7b1d36, 7.5, 10, 2);
-  burgundyRim.position.set(-3.8, -1.8, 3.2);
+  const slateRim = new THREE.PointLight(0x536878, 6.2, 10, 2);
+  slateRim.position.set(-3.8, -1.8, 3.2);
   const topGlint = new THREE.PointLight(0xffffff, 4.5, 8, 2);
   topGlint.position.set(-1.4, 4.7, 4.4);
-  scene.add(ambient, key, coolRim, burgundyRim, topGlint);
+  scene.add(ambient, key, coolRim, slateRim, topGlint);
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2(2, 2);
@@ -894,8 +894,8 @@ export async function mountHomeLensScene(
         : [button.mesh.material];
       materials.forEach(material => {
         if (!(material instanceof THREE.MeshStandardMaterial)) return;
-        material.emissive.set(0x7b1d36);
-        material.emissiveIntensity = button.press * 0.52;
+        material.emissive.set(0x3a4a58);
+        material.emissiveIntensity = button.press * 0.42;
       });
     });
 

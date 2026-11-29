@@ -26,13 +26,13 @@ export function createHomeLensMaterials(): HomeLensMaterials {
   });
 
   const activeBody = new THREE.MeshPhysicalMaterial({
-    color: 0x3b0816,
+    color: 0x1b2229,
     metalness: 0.86,
     roughness: 0.3,
     clearcoat: 0.72,
     clearcoatRoughness: 0.22,
     envMapIntensity: 0.82,
-    emissive: 0x190208,
+    emissive: 0x0a0d10,
     emissiveIntensity: 0.22,
   });
 
@@ -44,10 +44,10 @@ export function createHomeLensMaterials(): HomeLensMaterials {
   });
 
   const activeEdge = new THREE.MeshStandardMaterial({
-    color: 0x9b2946,
+    color: 0x9bb0c1,
     metalness: 0.9,
     roughness: 0.24,
-    emissive: 0x7b1d36,
+    emissive: 0x536878,
     emissiveIntensity: 0.54,
     envMapIntensity: 0.9,
     toneMapped: false,
@@ -110,7 +110,7 @@ export function createHomeLensMaterials(): HomeLensMaterials {
   const glassCoating = new THREE.ShaderMaterial({
     uniforms: {
       coolTint: { value: new THREE.Color(0x315b72) },
-      warmTint: { value: new THREE.Color(0x7b1d36) },
+      warmTint: { value: new THREE.Color(0x536878) },
     },
     vertexShader: `
       varying vec2 vUv;

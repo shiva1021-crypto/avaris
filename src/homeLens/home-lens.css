@@ -60,7 +60,7 @@
   right: 0;
   bottom: 2px;
   height: 1.5px;
-  background: #9b2946;
+  background: #e5e4e2;
   transform: scaleX(0);
   transform-origin: center;
   transition: transform .28s cubic-bezier(0.65, 0.05, 0, 1);
@@ -81,7 +81,7 @@
 .home-lens-nav-index {
   font: 500 10px/1 ui-monospace, monospace;
   letter-spacing: .12em;
-  color: #9b2946;
+  color: #7c8c9b;
 }
 
 .home-lens-mobile-bar {
@@ -134,14 +134,14 @@
   }
 
   .home-lens-mobile-pill.is-active {
-    border-color: #9b2946;
-    background: rgb(123 29 54 / 24%);
+    border-color: rgb(229 228 226 / 62%);
+    background: rgb(83 104 120 / 26%);
   }
 
   .home-lens-mobile-index {
     font: 500 10px/1 ui-monospace, monospace;
     letter-spacing: .16em;
-    color: #d68ea0;
+    color: #9bb0c1;
   }
 
   .home-lens-mobile-label {

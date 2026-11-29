@@ -338,7 +338,7 @@ export async function loadGlobe(
   rotatingSurface.add(network);
   root.add(rotatingSurface);
 
-  const ringColors = [0xe0708a, 0x9b2946, 0xb84a63];
+  const ringColors = [0xc8d3dc, 0x536878, 0x899aa8];
   const ringOpacities = [0.78, 0.44, 0.58];
   const rings = options.includeRings === false ? [] : ringConfig.radiusMultipliers.map((multiplier, index) => {
     const pivot = new THREE.Group();

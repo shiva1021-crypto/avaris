@@ -145,7 +145,7 @@ export const digitalSceneConfig = {
   lighting: {
     key: 1.45,
     rim: 4.0,
-    burgundy: 16,
+    slateAccent: 14,
     accent: 7,
     fill: 0.16,
     environment: 0.24,
