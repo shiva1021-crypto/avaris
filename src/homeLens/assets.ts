@@ -1,10 +1,10 @@
 import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
 import { digitalSceneConfig } from '../digitalScene/config';
 
-export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Final.glb';
+export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Optimized.glb';
 
 export const HOME_LENS_PREVIEW_SOURCES = {
-  'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.png',
+  'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.webp',
   'shop-brand-films': '/assets/digital-marketing/brand-films/screen-coastal-drive.webp',
   'weddings-events': '/assets/digital-marketing/work/wedding-film.webp',
   'our-work': '/assets/digital-marketing/work/product-film.webp',
@@ -27,14 +27,13 @@ export interface PreloadedHomeLensAssets {
 
 const CACHE_NAME = 'mybi-home-lens-assets-v3';
 
-// Stage 1 assets: homepage lens + lightweight default room (`marketing`) only so initial boot stays fast.
-const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [
-  { url: digitalSceneConfig.character.url, estimatedBytes: 3_720_000 },
-  { url: digitalSceneConfig.globe.mask, estimatedBytes: 8_300 },
-];
+// Stage 1 assets: homepage boot depends ONLY on the cinema lens GLB and lightweight WebP fallbacks.
+const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [];
 
-// Stage 2 background warm-up (remaining rooms, loaded progressively after homepage ready).
+// Stage 2 background warm-up (all destination assets warmed incrementally after homepage renders).
 const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
+  digitalSceneConfig.globe.mask,
+  digitalSceneConfig.character.url,
   digitalSceneConfig.brandFilms.headphonesUrl,
   digitalSceneConfig.brandFilms.screens.left,
   digitalSceneConfig.brandFilms.screens.upperRight,
@@ -44,15 +43,15 @@ const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
 ];
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
-  [HOME_LENS_MODEL_URL]: 18_395_960,
-  [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 1_941_000,
+  [HOME_LENS_MODEL_URL]: 6_060_000,
+  [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 117_000,
   [HOME_LENS_PREVIEW_SOURCES['shop-brand-films']]: 113_000,
   [HOME_LENS_PREVIEW_SOURCES['weddings-events']]: 58_000,
   [HOME_LENS_PREVIEW_SOURCES['our-work']]: 112_000,
 };
 
 const PREVIEW_MIME_TYPES: Record<PreviewId, string> = {
-  'business-marketing': 'image/png',
+  'business-marketing': 'image/webp',
   'shop-brand-films': 'image/webp',
   'weddings-events': 'image/webp',
   'our-work': 'image/webp',
@@ -229,10 +228,10 @@ async function fetchBinaryWithProgress(
 export function warmBackgroundStudioAssets() {
   if (backgroundWarmStarted) return;
   backgroundWarmStarted = true;
-  // Begin warming secondary rooms shortly after homepage readiness settles.
-  window.setTimeout(() => {
-    STAGE2_BACKGROUND_URLS.forEach(url => preloadCachedBinary(url));
-  }, 400);
+  // Stagger secondary asset warm-up gently so background fetches do not compete with initial lens frames.
+  STAGE2_BACKGROUND_URLS.forEach((url, index) => {
+    window.setTimeout(() => preloadCachedBinary(url), 60 + index * 90);
+  });
 }
 
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {

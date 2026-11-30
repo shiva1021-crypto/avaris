@@ -19,6 +19,7 @@ export interface StudioWorldDiagnostics {
   sharedSceneUuid: string;
   globeUuid: string | null;
   loadedRooms: StudioRoomId[];
+  warmReadyRooms: StudioRoomId[];
   loadedRoomCount: number;
   currentPreviewRoom: StudioRoomId;
   lockedTransitionDestination: string | null;
@@ -40,16 +41,19 @@ export interface StudioWorld {
   getBrandFilms(): BrandFilmsHandle | undefined;
   getWeddingsEvents(): WeddingsEventsHandle | undefined;
   hasRoomReady(roomId: StudioRoomId): boolean;
+  isTransitionWarmReady(roomId: StudioRoomId): boolean;
   getLoadedRooms(): StudioRoomId[];
   ensureRoomReady(roomId: StudioRoomId): Promise<void>;
   scheduleWarmup(): void;
+  setWarmupPaused(paused: boolean): void;
   setMotionEnabled(enabled: boolean): void;
   setPointerTarget(x: number): void;
   step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean): void;
   refreshRenderState(elapsed: number): void;
   prepareRender(mode: StudioWorldRenderMode, roomId?: StudioRoomId, reflectionStrength?: number): void;
   acquirePipeline(): RenderPipeline;
-  warmShadersForCamera(camera: THREE.PerspectiveCamera): Promise<void>;
+  acquireTransitionTarget(width: number, height: number): { target: THREE.WebGLRenderTarget; reallocated: boolean };
+  warmShadersForCamera(camera: THREE.PerspectiveCamera, roomId?: StudioRoomId): Promise<void>;
   getCleanForegroundRoots(): THREE.Object3D[];
   onForegroundLoaded(listener: (root: THREE.Object3D) => void): () => void;
   recordPortalRender(): void;

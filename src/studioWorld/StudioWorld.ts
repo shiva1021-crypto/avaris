@@ -24,8 +24,9 @@ export function createStudioWorld(
 ): StudioWorld {
   const lifecycleAbort = new AbortController();
   const signal = lifecycleAbort.signal;
+  const STUDIO_BG_COLOR = new THREE.Color(0x030407);
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x030407);
+  scene.background = STUDIO_BG_COLOR;
   scene.fog = null;
   scene.environment = webgl.getSharedRoomEnvironment().texture;
   scene.environmentIntensity = 0.58;
@@ -51,6 +52,8 @@ export function createStudioWorld(
   let disposed = false;
   let motionEnabled = !webgl.reducedMotion;
   let warmupScheduled = false;
+  let warmupPaused = false;
+  const warmupResumeResolvers: Array<() => void> = [];
   let weddingsTimer: number | undefined;
   let brandFilmsTimer: number | undefined;
 
@@ -63,14 +66,33 @@ export function createStudioWorld(
   let currentMode: StudioWorldRenderMode = 'portal';
   let currentRoomId: StudioRoomId = 'marketing';
   let sharedPipeline: RenderPipeline | null = null;
-  const compiledWarmSignatures = new Set<string>();
+  let sharedTransitionTarget: THREE.WebGLRenderTarget | null = null;
+  let untrackTransitionTarget: (() => void) | null = null;
+  const pendingCompileRoots = new Set<THREE.Object3D>();
+  const warmReadyRooms = new Set<StudioRoomId>();
   const inFlightWarmPromises = new Map<string, Promise<void>>();
 
   const foregroundListeners = new Set<(root: THREE.Object3D) => void>();
 
   function notifyForegroundLoaded(root: THREE.Object3D) {
+    pendingCompileRoots.add(root);
     sharedPipeline?.addCleanForeground(root);
     foregroundListeners.forEach(listener => listener(root));
+  }
+
+  function setWarmupPaused(paused: boolean) {
+    warmupPaused = paused;
+    if (!paused && warmupResumeResolvers.length > 0) {
+      const resolvers = warmupResumeResolvers.splice(0);
+      resolvers.forEach(resolve => resolve());
+    }
+  }
+
+  function waitIfWarmupPaused(): Promise<void> {
+    if (!warmupPaused || disposed) return Promise.resolve();
+    return new Promise(resolve => {
+      warmupResumeResolvers.push(resolve);
+    });
   }
 
   function ensureGlobe(): Promise<GlobeHandle | undefined> {
@@ -233,6 +255,51 @@ export function createStudioWorld(
     }
   }
 
+  function isTransitionWarmReady(roomId: StudioRoomId): boolean {
+    return warmReadyRooms.has(roomId);
+  }
+
+  function nextAnimationFrame(): Promise<void> {
+    return new Promise(resolve => requestAnimationFrame(() => resolve()));
+  }
+
+  function initObjectTextures(root: THREE.Object3D) {
+    root.traverse(obj => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach(mat => {
+        Object.values(mat).forEach(val => {
+          if (val instanceof THREE.Texture) {
+            webgl.renderer.initTexture(val);
+          }
+        });
+      });
+    });
+  }
+
+  function acquireTransitionTarget(width: number, height: number): { target: THREE.WebGLRenderTarget; reallocated: boolean } {
+    const targetW = Math.max(1, Math.round(width));
+    const targetH = Math.max(1, Math.round(height));
+    let reallocated = false;
+    if (!sharedTransitionTarget) {
+      sharedTransitionTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      sharedTransitionTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      untrackTransitionTarget = webgl.trackRenderTarget(sharedTransitionTarget);
+      reallocated = true;
+    } else if (sharedTransitionTarget.width !== targetW || sharedTransitionTarget.height !== targetH) {
+      sharedTransitionTarget.setSize(targetW, targetH);
+      reallocated = true;
+    }
+    return { target: sharedTransitionTarget, reallocated };
+  }
+
   function acquirePipeline(): RenderPipeline {
     if (!sharedPipeline) {
       sharedPipeline = new RenderPipeline(webgl.renderer, {
@@ -247,11 +314,28 @@ export function createStudioWorld(
     return sharedPipeline;
   }
 
-  async function warmShadersForCamera(camera: THREE.PerspectiveCamera): Promise<void> {
+  async function warmShadersForCamera(
+    camera: THREE.PerspectiveCamera,
+    roomId?: StudioRoomId,
+    options?: { compileAllPending?: boolean },
+  ): Promise<void> {
     if (disposed) return;
-    const loadedKey = getLoadedRooms().join(',');
-    if (compiledWarmSignatures.has(loadedKey)) return;
-    const existing = inFlightWarmPromises.get(loadedKey);
+    const targetKey = roomId ?? 'all';
+    const roomSpecificRoot =
+      roomId === 'brand-films' ? brandFilms?.root
+      : roomId === 'weddings-events' ? weddingsEvents?.root
+      : roomId === 'about' ? aboutChair?.root
+      : undefined;
+    const targetNeedsCompile = options?.compileAllPending
+      ? pendingCompileRoots.size > 0
+      : roomId
+        ? Boolean(roomSpecificRoot && pendingCompileRoots.has(roomSpecificRoot))
+        : pendingCompileRoots.size > 0;
+    const roomAlreadyWarm = !roomId || warmReadyRooms.has(roomId);
+    if (sharedPipeline?.hasWarmedOnce() && roomAlreadyWarm && !targetNeedsCompile) {
+      return;
+    }
+    const existing = inFlightWarmPromises.get(targetKey);
     if (existing) {
       await existing;
       return;
@@ -261,17 +345,49 @@ export function createStudioWorld(
       const prevMode = currentMode;
       const prevRoom = currentRoomId;
       const pipeline = acquirePipeline();
-      prepareRender('destination', currentRoomId);
-      await pipeline.warmUp(scene, camera, getCleanForegroundRoots().length > 0);
-      compiledWarmSignatures.add(loadedKey);
+      const dims = webgl.getCssDimensions();
+      const cssW = Math.max(320, dims.width);
+      const cssH = Math.max(320, dims.height);
+      const dpr = Math.max(1, dims.pixelRatio);
+      pipeline.resize(cssW, cssH, dpr);
+      const { target: warmTarget } = acquireTransitionTarget(cssW * dpr, cssH * dpr);
+
+      const targetRoom = roomId ?? currentRoomId;
+      const rootsToCompile = options?.compileAllPending || !roomId
+        ? Array.from(pendingCompileRoots)
+        : (roomSpecificRoot && pendingCompileRoots.has(roomSpecificRoot) ? [roomSpecificRoot] : []);
+      prepareRender('destination', targetRoom);
+      if (pipeline.hasWarmedOnce() && rootsToCompile.length > 0) {
+        // Incrementally compile only the needed room root(s) instead of re-warming the entire pipeline.
+        if (getCleanForegroundRoots().length > 0) {
+          pipeline.ensureForegroundMergeTargets();
+          await Promise.all(rootsToCompile.map(root => webgl.renderer.compileAsync(root, camera, scene)));
+        }
+        if (warmTarget && cssW > 1 && cssH > 1) {
+          pipeline.render(scene, camera, 0, warmTarget, { updateReflection: true });
+        }
+        rootsToCompile.forEach(root => pendingCompileRoots.delete(root));
+      } else {
+        await pipeline.warmUp(scene, camera, getCleanForegroundRoots().length > 0, warmTarget);
+        if (!roomId || options?.compileAllPending) {
+          pendingCompileRoots.clear();
+        } else if (roomSpecificRoot) {
+          pendingCompileRoots.delete(roomSpecificRoot);
+        }
+      }
+      if (roomId) {
+        warmReadyRooms.add(roomId);
+      } else {
+        getLoadedRooms().forEach(id => warmReadyRooms.add(id));
+      }
       prepareRender(prevMode, prevRoom);
     })();
-    inFlightWarmPromises.set(loadedKey, task);
+    inFlightWarmPromises.set(targetKey, task);
     try {
       await task;
     } finally {
-      if (inFlightWarmPromises.get(loadedKey) === task) {
-        inFlightWarmPromises.delete(loadedKey);
+      if (inFlightWarmPromises.get(targetKey) === task) {
+        inFlightWarmPromises.delete(targetKey);
       }
     }
   }
@@ -279,30 +395,102 @@ export function createStudioWorld(
   function scheduleWarmup() {
     if (disposed || warmupScheduled) return;
     warmupScheduled = true;
-    void ensureGlobe().then(() => {
-      if (disposed) return;
-      const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
-      void warmShadersForCamera(warmCam);
-    });
-    // Prioritize Shop & Brand Films immediately (cycle #2) before Weddings & Events (#3).
-    brandFilmsTimer = window.setTimeout(() => {
-      if (!disposed) {
-        void ensureBrandFilms().then(() => {
-          if (disposed) return;
-          const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
-          void warmShadersForCamera(warmCam);
-        });
+
+    const runWarmQueue = async () => {
+      try {
+        await ensureGlobe();
+        if (disposed) return;
+        await waitIfWarmupPaused();
+        await nextAnimationFrame();
+        if (disposed) return;
+        const dims = webgl.getCssDimensions();
+        const aspect = Math.max(0.5, dims.width / Math.max(1, dims.height));
+        const warmCam = new THREE.PerspectiveCamera(42, aspect, 0.05, 70);
+        const mktCfg = digitalSceneConfig.rooms.marketing;
+        warmCam.position.set(digitalSceneConfig.hub[0], mktCfg.cameraY, digitalSceneConfig.hub[2]);
+        warmCam.lookAt(digitalSceneConfig.hub[0], mktCfg.targetY, 0);
+        warmCam.updateMatrixWorld(true);
+        await waitIfWarmupPaused();
+        await warmShadersForCamera(warmCam, 'marketing');
+        warmReadyRooms.add('work');
+
+        await nextAnimationFrame();
+        await nextAnimationFrame();
+        await waitIfWarmupPaused();
+        if (disposed) return;
+        const bf = await ensureBrandFilms();
+        if (disposed) return;
+        if (bf) {
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          initObjectTextures(bf.root);
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          const bfCfg = digitalSceneConfig.rooms['brand-films'];
+          warmCam.position.set(digitalSceneConfig.hub[0], bfCfg.cameraY, digitalSceneConfig.hub[2]);
+          warmCam.lookAt(
+            digitalSceneConfig.hub[0] + Math.sin(bfCfg.yaw) * bfCfg.distance,
+            bfCfg.targetY,
+            digitalSceneConfig.hub[2] - Math.cos(bfCfg.yaw) * bfCfg.distance,
+          );
+          warmCam.updateMatrixWorld(true);
+          await waitIfWarmupPaused();
+          await warmShadersForCamera(warmCam, 'brand-films');
+        }
+
+        await nextAnimationFrame();
+        await nextAnimationFrame();
+        await waitIfWarmupPaused();
+        if (disposed) return;
+        const we = await ensureWeddingsEvents();
+        if (disposed) return;
+        if (we) {
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          initObjectTextures(we.root);
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          const weCfg = digitalSceneConfig.rooms['weddings-events'];
+          warmCam.position.set(digitalSceneConfig.hub[0], weCfg.cameraY, digitalSceneConfig.hub[2]);
+          warmCam.lookAt(
+            digitalSceneConfig.hub[0] + Math.sin(weCfg.yaw) * weCfg.distance,
+            weCfg.targetY,
+            digitalSceneConfig.hub[2] - Math.cos(weCfg.yaw) * weCfg.distance,
+          );
+          warmCam.updateMatrixWorld(true);
+          await waitIfWarmupPaused();
+          await warmShadersForCamera(warmCam, 'weddings-events');
+        }
+
+        await nextAnimationFrame();
+        await nextAnimationFrame();
+        await waitIfWarmupPaused();
+        if (disposed) return;
+        const ac = await ensureAboutChair();
+        if (disposed) return;
+        if (ac) {
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          initObjectTextures(ac.root);
+          await waitIfWarmupPaused();
+          await nextAnimationFrame();
+          const acCfg = digitalSceneConfig.rooms.about;
+          warmCam.position.set(digitalSceneConfig.hub[0], acCfg.cameraY, digitalSceneConfig.hub[2]);
+          warmCam.lookAt(
+            digitalSceneConfig.hub[0] + Math.sin(acCfg.yaw) * acCfg.distance,
+            acCfg.targetY,
+            digitalSceneConfig.hub[2] - Math.cos(acCfg.yaw) * acCfg.distance,
+          );
+          warmCam.updateMatrixWorld(true);
+          await waitIfWarmupPaused();
+          await warmShadersForCamera(warmCam, 'about');
+        }
+      } catch {
+        // Fallback ensureRoomReady still guarantees readiness on demand.
       }
-    }, 50);
-    weddingsTimer = window.setTimeout(() => {
-      if (!disposed) {
-        void ensureWeddingsEvents().then(() => {
-          if (disposed) return;
-          const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
-          void warmShadersForCamera(warmCam);
-        });
-      }
-    }, 550);
+    };
+
+    void runWarmQueue();
   }
 
   function step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean) {
@@ -338,7 +526,7 @@ export function createStudioWorld(
     if (disposed) return;
     currentMode = mode;
     currentRoomId = roomId;
-    scene.background = new THREE.Color(0x030407);
+    scene.background = STUDIO_BG_COLOR;
     scene.environment = webgl.getSharedRoomEnvironment().texture;
     scene.environmentIntensity = 0.58;
 
@@ -396,6 +584,7 @@ export function createStudioWorld(
       sharedSceneUuid: scene.uuid,
       globeUuid: globe?.root.uuid ?? null,
       loadedRooms,
+      warmReadyRooms: Array.from(warmReadyRooms),
       loadedRoomCount: loadedRooms.length,
       currentPreviewRoom: telemetry.getPreviewRoom(),
       lockedTransitionDestination: telemetry.getLockedTransitionDestination(),
@@ -415,6 +604,10 @@ export function createStudioWorld(
     if (brandFilmsTimer !== undefined) window.clearTimeout(brandFilmsTimer);
     unregisterRestore();
     foregroundListeners.clear();
+    untrackTransitionTarget?.();
+    untrackTransitionTarget = null;
+    sharedTransitionTarget?.dispose();
+    sharedTransitionTarget = null;
     sharedPipeline?.dispose();
     sharedPipeline = null;
     aboutChair?.dispose();
@@ -440,15 +633,18 @@ export function createStudioWorld(
     getBrandFilms: () => brandFilms,
     getWeddingsEvents: () => weddingsEvents,
     hasRoomReady,
+    isTransitionWarmReady,
     getLoadedRooms,
     ensureRoomReady,
     scheduleWarmup,
+    setWarmupPaused,
     setMotionEnabled,
     setPointerTarget: x => room.setPointerTarget(x),
     step,
     refreshRenderState,
     prepareRender,
     acquirePipeline,
+    acquireTransitionTarget,
     warmShadersForCamera,
     getCleanForegroundRoots,
     onForegroundLoaded,

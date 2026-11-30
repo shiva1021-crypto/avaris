@@ -60,6 +60,8 @@ export interface TransitionDiagnosticsSnapshot {
   canvasElement: HTMLCanvasElement;
   rendererCreationCount: number;
   lastFrameDurationMs: number;
+  gpuFrameMs: number | null;
+  adaptiveScale: number;
   lastPipelinePassCount: number;
   rendererInfo: {
     calls: number;

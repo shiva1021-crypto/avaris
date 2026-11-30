@@ -51,6 +51,37 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   let frameIndex = 0;
   let cssWidth = 1;
   let cssHeight = 1;
+  let lastPixelRatio = 1;
+
+  // Optional EXT_disjoint_timer_query_webgl2 passive GPU timing (non-blocking, polls completed queries).
+  interface ExtDisjointTimerQueryWebGL2 {
+    TIME_ELAPSED_EXT: number;
+    GPU_DISJOINT_EXT: number;
+  }
+  const glContext = renderer.getContext() as WebGL2RenderingContext;
+  const timerExt =
+    typeof WebGL2RenderingContext !== 'undefined' && glContext instanceof WebGL2RenderingContext
+      ? (glContext.getExtension('EXT_disjoint_timer_query_webgl2') as ExtDisjointTimerQueryWebGL2 | null)
+      : null;
+  const pendingGpuQueries: WebGLQuery[] = [];
+  let activeGpuQuery: WebGLQuery | null = null;
+  let lastGpuFrameMs: number | null = null;
+
+  function pollCompletedGpuQueries() {
+    if (!timerExt || pendingGpuQueries.length === 0) return;
+    const disjoint = glContext.getParameter(timerExt.GPU_DISJOINT_EXT);
+    while (pendingGpuQueries.length > 0) {
+      const q = pendingGpuQueries[0];
+      const available = glContext.getQueryParameter(q, glContext.QUERY_RESULT_AVAILABLE);
+      if (!available) break;
+      pendingGpuQueries.shift();
+      if (!disjoint) {
+        const ns = glContext.getQueryParameter(q, glContext.QUERY_RESULT) as number;
+        lastGpuFrameMs = Number((ns / 1_000_000).toFixed(2));
+      }
+      glContext.deleteQuery(q);
+    }
+  }
 
   const resizeObserver = new ResizeObserver(() => {
     resizeActiveScene();
@@ -122,6 +153,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
 
     cssWidth = width;
     cssHeight = height;
+    lastPixelRatio = pixelRatio;
 
     if (!contextLost) {
       resetRendererState();
@@ -145,8 +177,23 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       activeScene.update(delta, elapsed, reducedMotion);
     }
 
+    pollCompletedGpuQueries();
+    if (timerExt && !activeGpuQuery && pendingGpuQueries.length < 4) {
+      const q = glContext.createQuery();
+      if (q) {
+        glContext.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
+        activeGpuQuery = q;
+      }
+    }
+
     resetRendererState();
     activeScene.render(renderer, elapsed);
+
+    if (timerExt && activeGpuQuery) {
+      glContext.endQuery(timerExt.TIME_ELAPSED_EXT);
+      pendingGpuQueries.push(activeGpuQuery);
+      activeGpuQuery = null;
+    }
   }
 
   function tick(now: number) {
@@ -326,6 +373,8 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     contextLost = true;
     contextLosses += 1;
     stopLoop();
+    pendingGpuQueries.length = 0;
+    activeGpuQuery = null;
     sharedRoomEnv?.dispose();
     sharedRoomEnv = null;
   }
@@ -418,6 +467,8 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     activateScene,
     beginHandover,
     resetFrameClock,
+    getLastGpuFrameMs: () => lastGpuFrameMs,
+    getCssDimensions: () => ({ width: cssWidth, height: cssHeight, pixelRatio: lastPixelRatio }),
     renderImmediate,
     requestResize,
     getSharedRoomEnvironment,

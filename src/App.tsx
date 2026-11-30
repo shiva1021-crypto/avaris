@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type MouseEvent } from 'react';
+import { flushSync } from 'react-dom';
 import gsap from 'gsap';
 import StudioIntro, { shouldPlayIntro } from './StudioIntro';
 import HomeLensDial from './HomeLensDial';
@@ -186,9 +187,17 @@ function AppRouter() {
     }
     const nextPath = normalizePath(url.pathname);
     if (nextPath === normalizePath(window.location.pathname) && url.search === window.location.search && url.hash === window.location.hash) return;
-    setSpaNavigated(true);
     window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
-    setPathname(nextPath);
+    if (STUDIO_ROUTES[nextPath] && CachedDigitalMarketingPage) {
+      // Synchronous flush commits destination UI on the exact handover frame (zero 1-frame DOM lag).
+      flushSync(() => {
+        setSpaNavigated(true);
+        setPathname(nextPath);
+      });
+    } else {
+      setSpaNavigated(true);
+      setPathname(nextPath);
+    }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 

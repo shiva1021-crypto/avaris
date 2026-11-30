@@ -163,7 +163,7 @@ export const digitalSceneConfig = {
     },
   },
   performance: {
-    desktopDpr: 2,
-    mobileDpr: 1.75,
+    desktopDpr: 1.5,
+    mobileDpr: 1.5,
   },
 };

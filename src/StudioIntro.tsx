@@ -84,7 +84,7 @@ export default function StudioIntro({
       onRevealStartRef.current?.();
       try { sessionStorage.setItem(seenKey, '1'); } catch { /* Playback works without storage. */ }
 
-      const exitDelay = reducedMotion ? 40 : 820;
+      const exitDelay = reducedMotion ? 40 : 540;
       finishTimer = window.setTimeout(() => {
         finishRef.current();
         requestAnimationFrame(() =>
@@ -100,10 +100,10 @@ export default function StudioIntro({
       const target = readyRef.current ? 1 : Math.max(targetProgressRef.current, 0.04);
       const current = visualProgressRef.current;
 
-      // Ensure a composed, smooth sweep on cached refreshes without stalling cold loads.
-      const minSweepDuration = reducedMotion ? 0 : fromCacheRef.current ? 520 : 620;
+      // Ensure a composed, smooth sweep without artificial stall on fast/cached boots.
+      const minSweepDuration = reducedMotion ? 0 : fromCacheRef.current ? 300 : 360;
       const elapsed = now - mountedAtRef.current;
-      const maxRatePerSec = reducedMotion ? 10 : fromCacheRef.current ? 2.1 : 2.6;
+      const maxRatePerSec = reducedMotion ? 10 : fromCacheRef.current ? 3.2 : 3.4;
       const easedTarget = current + (target - current) * (1 - Math.exp(-dt * 11));
       const nextProgress = Math.min(target, Math.min(easedTarget, current + maxRatePerSec * dt));
 

@@ -23,7 +23,7 @@ import {
 import { createPortalProjectionMaterial } from '../transitions/shaders/portalProjection';
 import type { LensApertureRefs } from '../transitions/LensPortalTransition';
 import { acquireTransitionController } from '../transitions/TransitionController';
-import { perfMark } from '../transitions/perfMarks';
+import { perfMark, perfMeasure } from '../transitions/perfMarks';
 
 const BASE_EXPOSURE = 1.18;
 
@@ -133,16 +133,22 @@ export async function mountHomeLensScene(
 
   const loader = new GLTFLoader();
   const previewIds = Object.keys(HOME_LENS_PREVIEW_SOURCES) as PreviewId[];
+  perfMark('mybi:lens-fetch-start');
   const { modelBuffer, previewBlobs } = await preloadHomeLensAssets();
+  perfMark('mybi:lens-fetch-end');
+  perfMeasure('mybi:lens-fetch', 'mybi:lens-fetch-start', 'mybi:lens-fetch-end');
   if (signal.aborted) {
     throw abortError();
   }
 
   reportHomeLensStage('parsing', 0.84);
+  perfMark('mybi:lens-parse-start');
   const [gltf, ...decodedImages] = await Promise.all([
     loader.parseAsync(modelBuffer, '/assets/models/'),
     ...previewIds.map(id => decodeBlobToImage(previewBlobs[id])),
   ]);
+  perfMark('mybi:lens-parse-end');
+  perfMeasure('mybi:lens-parse', 'mybi:lens-parse-start', 'mybi:lens-parse-end');
   const previewTextures = Object.fromEntries(
     previewIds.map((id, index) => {
       const texture = new THREE.Texture(decodedImages[index]);
@@ -299,8 +305,14 @@ export async function mountHomeLensScene(
   const studioWorld = acquireStudioWorld(webgl, mobile);
   const transitionController = acquireTransitionController(webgl, studioWorld, mobile);
   let livePortal: LiveStudioPortal | undefined;
+  let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
   let irisCyclePhase = 0;
+  let activeCycleSlot = 0;
+  let lastCycleBucket = 0;
+  let holdingReadyPreview = false;
   let currentCyclePage: PreviewId = 'business-marketing';
+  let firstLensRendered = false;
+  let firstPortalRendered = false;
   let lockedPreviewId: PreviewId = 'business-marketing';
   let revealActive = shouldReveal;
   let revealProgress = shouldReveal ? 1 : 0;
@@ -360,6 +372,33 @@ export async function mountHomeLensScene(
     transitionStartRotZ = lensHolder.rotation.z;
 
     if (!livePortal) {
+      if (livePortalPromise) {
+        void livePortalPromise.then(portal => {
+          if (disposed || signal.aborted || transitionController.isLockedForExplore()) return;
+          if (!portal) {
+            Promise.resolve(options.onTransitionStart?.(targetPath)).finally(() => commitNavigation(targetPath));
+            return;
+          }
+          portal.setRoom(lockedPreviewId);
+          void transitionController.startTransition({
+            previewId: lockedPreviewId,
+            roomId: targetRoomId,
+            targetPath,
+            portalCamera: portal.camera,
+            homeCamera: camera,
+            prepareRoute: () => Promise.resolve(options.onTransitionStart?.(targetPath)),
+            onApproachStart: () => {
+              options.onApproachStart?.();
+            },
+            onCommitRoute: commitNavigation,
+            onFailed: () => {
+              setDiagnosticLockedDestination(null);
+              options.onTransitionFailed?.();
+            },
+          });
+        });
+        return;
+      }
       Promise.resolve(options.onTransitionStart?.(targetPath)).finally(() => commitNavigation(targetPath));
       return;
     }
@@ -409,12 +448,39 @@ export async function mountHomeLensScene(
         // never lingers shut for seconds while cycling between rooms.
         irisCyclePhase = sceneElapsed * 1.45 + 0.65;
         const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
-        const easedIris = Math.pow(cycle, 0.58);
+        let easedIris = Math.pow(cycle, 0.58);
+
+        const cycleBucket = Math.floor(irisCyclePhase / (Math.PI * 2));
+        if (cycleBucket !== lastCycleBucket) {
+          lastCycleBucket = cycleBucket;
+          const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
+          const nextCandidate = CYCLE_ORDER[nextSlot];
+          const nextRoomId = PREVIEW_TO_ROOM[nextCandidate];
+          const candidateReady = Boolean(
+            livePortal?.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(nextRoomId),
+          );
+          if (candidateReady) {
+            activeCycleSlot = nextSlot;
+            currentCyclePage = nextCandidate;
+            holdingReadyPreview = false;
+          } else {
+            // Keep displaying current ready destination instead of closing onto an unready room.
+            holdingReadyPreview = true;
+          }
+        } else if (holdingReadyPreview) {
+          const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
+          const nextCandidate = CYCLE_ORDER[nextSlot];
+          if (livePortal?.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(PREVIEW_TO_ROOM[nextCandidate])) {
+            activeCycleSlot = nextSlot;
+            currentCyclePage = nextCandidate;
+            holdingReadyPreview = false;
+          } else {
+            easedIris = Math.max(easedIris, 0.82);
+          }
+        }
+
         openAction.paused = true;
         openAction.time = openDuration * (0.04 + 0.88 * easedIris);
-
-        const cycleIndex = Math.floor(irisCyclePhase / (Math.PI * 2)) % CYCLE_ORDER.length;
-        currentCyclePage = CYCLE_ORDER[cycleIndex];
         setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
         const portalAlpha = easedIris > 0.025 ? Math.min(1, (easedIris - 0.025) / 0.12) : 0;
         previewMaterial.uniforms.previewOpacity.value = portalAlpha;
@@ -427,6 +493,10 @@ export async function mountHomeLensScene(
           if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
             livePortal.setRoom(currentCyclePage);
             livePortal.renderPortal(delta, globalElapsed);
+            if (!firstPortalRendered) {
+              firstPortalRendered = true;
+              perfMark('mybi:first-portal-render');
+            }
             previewMaterial.uniforms.previewMap.value = livePortal.texture;
             previewMaterial.uniforms.uNeedsEncode.value = 0;
           } else {
@@ -544,6 +614,10 @@ export async function mountHomeLensScene(
     activeRenderer.autoClear = true;
     activeRenderer.shadowMap.enabled = false;
     activeRenderer.render(scene, camera);
+    if (!firstLensRendered) {
+      firstLensRendered = true;
+      perfMark('mybi:first-lens-render');
+    }
   }
 
   function reveal() {
@@ -638,28 +712,16 @@ export async function mountHomeLensScene(
   }
 
   reportHomeLensStage('compiling', 0.94);
-  try {
-    livePortal = await createLiveStudioPortal(webgl, studioWorld, mobile, signal);
-    livePortal.setRoom('business-marketing');
-    livePortal.renderPortal(0, webgl.elapsed, true);
-    if (prefersReducedMotion) {
-      previewMaterial.uniforms.previewMap.value = livePortal.texture;
-      previewMaterial.uniforms.previewOpacity.value = 0.92;
-      previewDisc.visible = true;
-    }
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      disposeResources();
-      throw error;
-    }
-    console.warn('Live water-drop portal unavailable; falling back to static preview.', error);
-  }
-  if (signal.aborted) {
-    disposeResources();
-    throw abortError();
-  }
   Object.values(previewTextures).forEach(texture => renderer.initTexture(texture));
+  previewMaterial.uniforms.previewMap.value = previewTextures['business-marketing'];
+  previewMaterial.uniforms.uNeedsEncode.value = 1;
+  previewMaterial.uniforms.previewOpacity.value = 0.92;
+  previewDisc.visible = true;
+
+  perfMark('mybi:lens-compile-start');
   await renderer.compileAsync(scene, camera);
+  perfMark('mybi:lens-compile-end');
+  perfMeasure('mybi:lens-compile', 'mybi:lens-compile-start', 'mybi:lens-compile-end');
   if (signal.aborted) {
     disposeResources();
     throw abortError();
@@ -675,7 +737,7 @@ export async function mountHomeLensScene(
     id: 'home',
     hostElement: host,
     canvasClassName: 'home-lens-canvas',
-    dprCap: narrow => (narrow ? 2 : 1.75),
+    dprCap: () => 1.5,
     resize: resizeScene,
     update: updateScene,
     render: renderScene,
@@ -699,6 +761,36 @@ export async function mountHomeLensScene(
   webgl.activateScene('home');
   warmBackgroundStudioAssets();
   reportHomeLensStage('ready', 1);
+
+  // Boot live 3D studio portal asynchronously after homepage lens renders immediately.
+  livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
+    .then(portal => {
+      if (disposed || signal.aborted) {
+        portal.dispose();
+        return undefined;
+      }
+      livePortal = portal;
+      livePortal.setRoom(currentCyclePage);
+      livePortal.renderPortal(0, webgl.elapsed, true);
+      if (!firstPortalRendered) {
+        firstPortalRendered = true;
+        perfMark('mybi:first-portal-render');
+      }
+      if (prefersReducedMotion) {
+        previewMaterial.uniforms.previewMap.value = livePortal.texture;
+        previewMaterial.uniforms.uNeedsEncode.value = 0;
+        previewMaterial.uniforms.previewOpacity.value = 0.92;
+        previewDisc.visible = true;
+        webgl.renderImmediate('home');
+      }
+      return portal;
+    })
+    .catch(error => {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        console.warn('Live water-drop portal unavailable; keeping static preview.', error);
+      }
+      return undefined;
+    });
 
   return {
     dispose,

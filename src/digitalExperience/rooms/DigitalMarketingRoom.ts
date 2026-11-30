@@ -50,12 +50,15 @@ const screenFragmentShader = `
     float sideGlow = smoothstep(1.1, -0.65, p.x) * 0.42 + smoothstep(-1.1, 0.7, p.x) * 0.16;
     float grain = hash(floor(gl_FragCoord.xy * 0.55) + uPhase) * 0.018;
     float softField = 0.13 + waveA * 0.38 + waveB * 0.19 + sideGlow * 0.12;
-    vec2 blurStep = vec2(uFocusBlur, uFocusBlur * 0.55);
-    vec3 media = texture2D(uTexture, vUv).rgb * 0.4;
-    media += texture2D(uTexture, vUv + vec2(blurStep.x, 0.0)).rgb * 0.15;
-    media += texture2D(uTexture, vUv - vec2(blurStep.x, 0.0)).rgb * 0.15;
-    media += texture2D(uTexture, vUv + vec2(0.0, blurStep.y)).rgb * 0.15;
-    media += texture2D(uTexture, vUv - vec2(0.0, blurStep.y)).rgb * 0.15;
+    vec3 media = texture2D(uTexture, vUv).rgb;
+    if (uFocusBlur > 0.0001) {
+      vec2 blurStep = vec2(uFocusBlur, uFocusBlur * 0.55);
+      media *= 0.4;
+      media += texture2D(uTexture, vUv + vec2(blurStep.x, 0.0)).rgb * 0.15;
+      media += texture2D(uTexture, vUv - vec2(blurStep.x, 0.0)).rgb * 0.15;
+      media += texture2D(uTexture, vUv + vec2(0.0, blurStep.y)).rgb * 0.15;
+      media += texture2D(uTexture, vUv - vec2(0.0, blurStep.y)).rgb * 0.15;
+    }
     float mediaLuma = dot(media, vec3(0.299, 0.587, 0.114));
     vec3 glass = vec3(0.024) + uAccent * softField;
     glass = mix(glass, media * (0.92 + mediaLuma * 0.18), uTextureReady * 0.97);
@@ -263,6 +266,9 @@ export function createDigitalMarketingRoom(
   root.add(seamBlend);
   reflectionExclusions.push(seamBlend);
 
+  const sharedPanelGeometry = new THREE.PlaneGeometry(1, 1);
+  geometries.add(sharedPanelGeometry);
+
   function addScreenRing(options: {
     angles: number[];
     radius: number;
@@ -322,9 +328,8 @@ export function createDigitalMarketingRoom(
       }
 
       const panelGroup = new THREE.Group();
-      const panelGeometry = new THREE.PlaneGeometry(width, height);
-      geometries.add(panelGeometry);
-      const panel = new THREE.Mesh(panelGeometry, material);
+      const panel = new THREE.Mesh(sharedPanelGeometry, material);
+      panel.scale.set(width, height, 1);
       panel.renderOrder = 1;
       panelGroup.add(panel);
 
@@ -387,7 +392,7 @@ export function createDigitalMarketingRoom(
     phase: number;
     opacity: number;
   }> = [];
-  const smokePerRoom = mobile ? 3 : 5;
+  const smokePerRoom = mobile ? 2 : 3;
   let smokeIndex = 0;
   Object.values(digitalSceneConfig.rooms).forEach(roomConfig => {
     const forwardX = Math.sin(roomConfig.yaw);
@@ -427,9 +432,8 @@ export function createDigitalMarketingRoom(
     }
   });
 
-  const dustCount = mobile ? 90 : 200;
+  const dustCount = mobile ? 70 : 120;
   const dustPositions = new Float32Array(dustCount * 3);
-  const dustOrigins = new Float32Array(dustCount * 3);
   const dustPhases = new Float32Array(dustCount);
   for (let index = 0; index < dustCount; index += 1) {
     const angle = random() * Math.PI * 2;
@@ -437,17 +441,43 @@ export function createDigitalMarketingRoom(
     dustPositions[index * 3] = digitalSceneConfig.hub[0] + Math.sin(angle) * radius;
     dustPositions[index * 3 + 1] = 0.3 + random() * 4.2;
     dustPositions[index * 3 + 2] = digitalSceneConfig.hub[2] - Math.cos(angle) * radius;
-    dustOrigins.set(dustPositions.subarray(index * 3, index * 3 + 3), index * 3);
     dustPhases[index] = random() * Math.PI * 2;
   }
   const dustGeometry = new THREE.BufferGeometry();
   dustGeometry.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  dustGeometry.setAttribute('aPhase', new THREE.BufferAttribute(dustPhases, 1));
   geometries.add(dustGeometry);
-  const dustMaterial = new THREE.PointsMaterial({
-    map: dustTexture,
-    color: 0xd8dadd,
-    size: 0.018,
-    opacity: 0.25,
+  const dustMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uTexture: { value: dustTexture },
+      uColor: { value: new THREE.Color(0xd8dadd) },
+      uTime: { value: 0 },
+      uMotion: { value: 1 },
+      uPixelSize: { value: mobile ? 6 : 8 },
+    },
+    vertexShader: `
+      attribute float aPhase;
+      uniform float uTime;
+      uniform float uMotion;
+      uniform float uPixelSize;
+      void main() {
+        vec3 pos = position;
+        pos.x += sin(uTime * 0.12 + aPhase) * 0.045 * uMotion;
+        pos.y += cos(uTime * 0.16 + aPhase) * 0.035 * uMotion;
+        vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(uPixelSize * (4.0 / max(-mv.z, 1.0)), 1.0, 6.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uTexture;
+      uniform vec3 uColor;
+      void main() {
+        float alpha = texture2D(uTexture, gl_PointCoord).a * 0.25;
+        if (alpha < 0.005) discard;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -656,14 +686,8 @@ export function createDigitalMarketingRoom(
         wisp.sprite.position.y = wisp.origin.y + Math.cos(drift * 0.82) * 0.09;
         wisp.sprite.material.opacity = wisp.opacity * (0.86 + Math.sin(drift * 0.7) * 0.14);
       });
-      const positions = dustGeometry.getAttribute('position') as THREE.BufferAttribute;
-      const array = positions.array as Float32Array;
-      for (let index = 0; index < dustCount; index += 1) {
-        const phase = dustPhases[index];
-        array[index * 3] = dustOrigins[index * 3] + Math.sin(elapsed * 0.12 + phase) * 0.045;
-        array[index * 3 + 1] = dustOrigins[index * 3 + 1] + Math.cos(elapsed * 0.16 + phase) * 0.035;
-      }
-      positions.needsUpdate = true;
+      dustMaterial.uniforms.uTime.value = elapsed;
+      dustMaterial.uniforms.uMotion.value = motionEnabled ? 1 : 0;
 
       const desiredLampAngle = lampPointerTarget * 0.2;
       const lampAcceleration = (desiredLampAngle - lampAngle) * 7.2 - lampAngularVelocity * 2.7;

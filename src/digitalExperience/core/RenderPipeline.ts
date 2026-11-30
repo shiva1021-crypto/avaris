@@ -134,6 +134,9 @@ export class RenderPipeline {
 
   private width = 1;
   private height = 1;
+  private transitionScale = 1;
+  private scaledWidth = 1;
+  private scaledHeight = 1;
   private reflectionWidth = 1;
   private reflectionHeight = 1;
   private bloomWidth = 1;
@@ -142,6 +145,7 @@ export class RenderPipeline {
   private lastPassCount = 0;
   private lastDrawCalls = 0;
   private lastTriangles = 0;
+  private warmedOnce = false;
   private readonly trackTargetFn?: (target: THREE.WebGLRenderTarget) => () => void;
   private readonly savedClearColor = new THREE.Color();
   private readonly savedViewport = new THREE.Vector4();
@@ -173,16 +177,16 @@ export class RenderPipeline {
     }
   }
 
-  private ensureForegroundMergeTargets() {
+  public ensureForegroundMergeTargets() {
     if (!this.compositeTempTarget) {
       this.compositeTempTarget = createTarget(false, false);
       this.compositeTempTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
-      this.compositeTempTarget.setSize(this.width, this.height);
+      this.compositeTempTarget.setSize(this.scaledWidth, this.scaledHeight);
       if (this.trackTargetFn) this.untrackCallbacks.push(this.trackTargetFn(this.compositeTempTarget));
     }
     if (!this.foregroundTarget) {
       this.foregroundTarget = createTarget(true, true);
-      this.foregroundTarget.setSize(this.width, this.height);
+      this.foregroundTarget.setSize(this.scaledWidth, this.scaledHeight);
       if (this.trackTargetFn) this.untrackCallbacks.push(this.trackTargetFn(this.foregroundTarget));
     }
   }
@@ -195,7 +199,12 @@ export class RenderPipeline {
     return { calls: this.lastDrawCalls, triangles: this.lastTriangles };
   }
 
-  async warmUp(scene: THREE.Scene, camera: THREE.PerspectiveCamera, includeForeground = false): Promise<void> {
+  async warmUp(
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    includeForeground = false,
+    warmTarget: THREE.WebGLRenderTarget | null = null,
+  ): Promise<void> {
     if (includeForeground) {
       this.ensureForegroundMergeTargets();
     }
@@ -203,6 +212,45 @@ export class RenderPipeline {
       this.renderer.compileAsync(scene, camera),
       this.renderer.compileAsync(this.passScene, this.passCamera),
     ]);
+    // Execute one silent offscreen pipeline pass so framebuffers, bloom/reflection
+    // targets, textures, and D3D11 pipeline state objects are GPU-resident before Explore.
+    if (warmTarget && this.width > 1 && this.height > 1) {
+      this.render(scene, camera, 0, warmTarget, { updateReflection: true });
+      this.warmedOnce = true;
+    }
+  }
+
+  hasWarmedOnce(): boolean {
+    return this.warmedOnce;
+  }
+
+  setTransitionScale(scale: number) {
+    const clamped = Math.max(0.75, Math.min(1, scale));
+    if (Math.abs(clamped - this.transitionScale) < 0.01) return;
+    this.transitionScale = clamped;
+    this.applyInternalTargetSizes();
+  }
+
+  private applyInternalTargetSizes() {
+    this.scaledWidth = Math.max(1, Math.round(this.width * this.transitionScale));
+    this.scaledHeight = Math.max(1, Math.round(this.height * this.transitionScale));
+    const reflectionScale = this.mobile ? 0.28 : 0.38;
+    const bloomScale = this.mobile ? 0.2 : 0.26;
+    this.reflectionWidth = Math.max(1, Math.round(this.width * reflectionScale));
+    this.reflectionHeight = Math.max(1, Math.round(this.height * reflectionScale));
+    this.bloomWidth = Math.max(1, Math.round(this.width * bloomScale));
+    this.bloomHeight = Math.max(1, Math.round(this.height * bloomScale));
+
+    this.sceneTarget.setSize(this.scaledWidth, this.scaledHeight);
+    this.reflectionRaw.setSize(this.reflectionWidth, this.reflectionHeight);
+    this.reflectionBlurA.setSize(this.reflectionWidth, this.reflectionHeight);
+    this.reflectionBlurB.setSize(this.reflectionWidth, this.reflectionHeight);
+    this.bloomRaw.setSize(this.bloomWidth, this.bloomHeight);
+    this.bloomBlurA.setSize(this.bloomWidth, this.bloomHeight);
+    this.bloomBlurB.setSize(this.bloomWidth, this.bloomHeight);
+    this.compositeTempTarget?.setSize(this.scaledWidth, this.scaledHeight);
+    this.foregroundTarget?.setSize(this.scaledWidth, this.scaledHeight);
+    this.compositeMaterial.uniforms.uResolution.value.set(this.scaledWidth, this.scaledHeight);
   }
 
   addCleanForeground(object: THREE.Object3D) {
@@ -240,23 +288,7 @@ export class RenderPipeline {
 
     this.width = nextWidth;
     this.height = nextHeight;
-    const reflectionScale = this.mobile ? 0.35 : 0.5;
-    const bloomScale = this.mobile ? 0.22 : 0.32;
-    this.reflectionWidth = Math.max(1, Math.round(this.width * reflectionScale));
-    this.reflectionHeight = Math.max(1, Math.round(this.height * reflectionScale));
-    this.bloomWidth = Math.max(1, Math.round(this.width * bloomScale));
-    this.bloomHeight = Math.max(1, Math.round(this.height * bloomScale));
-
-    this.sceneTarget.setSize(this.width, this.height);
-    this.reflectionRaw.setSize(this.reflectionWidth, this.reflectionHeight);
-    this.reflectionBlurA.setSize(this.reflectionWidth, this.reflectionHeight);
-    this.reflectionBlurB.setSize(this.reflectionWidth, this.reflectionHeight);
-    this.bloomRaw.setSize(this.bloomWidth, this.bloomHeight);
-    this.bloomBlurA.setSize(this.bloomWidth, this.bloomHeight);
-    this.bloomBlurB.setSize(this.bloomWidth, this.bloomHeight);
-    this.compositeTempTarget?.setSize(this.width, this.height);
-    this.foregroundTarget?.setSize(this.width, this.height);
-    this.compositeMaterial.uniforms.uResolution.value.set(this.width, this.height);
+    this.applyInternalTargetSizes();
   }
 
   private renderPass(material: THREE.Material, target: THREE.WebGLRenderTarget | null) {

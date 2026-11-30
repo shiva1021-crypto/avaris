@@ -84,6 +84,9 @@ export class TransitionController {
   private scrubProgress: number | null = null;
   private approachFrameCount = 0;
   private recordedFirstCameraMove = false;
+  private adaptiveTransitionScale = 1;
+  private slowApproachFrames = 0;
+  private fastApproachFrames = 0;
 
   private lockedPreviewId: PreviewId | null = null;
   private lockedRoomId: StudioRoomId | null = null;
@@ -104,7 +107,6 @@ export class TransitionController {
 
   private pipeline: RenderPipeline | null = null;
   private destinationTarget: THREE.WebGLRenderTarget | null = null;
-  private untrackDestinationTarget: (() => void) | null = null;
   private unsubscribeForeground: (() => void) | null = null;
 
   private drawingBufferWidth = 1;
@@ -207,9 +209,10 @@ export class TransitionController {
     this.drawingBufferWidth = targetW;
     this.drawingBufferHeight = targetH;
 
-    if (this.destinationTarget && (this.destinationTarget.width !== targetW || this.destinationTarget.height !== targetH)) {
-      this.destinationTarget.setSize(targetW, targetH);
-      this.renderTargetReallocations += 1;
+    if (this.destinationTarget) {
+      const acquired = this.studioWorld.acquireTransitionTarget(targetW, targetH);
+      this.destinationTarget = acquired.target;
+      if (acquired.reallocated) this.renderTargetReallocations += 1;
     }
 
     if (this.pipeline) {
@@ -229,25 +232,12 @@ export class TransitionController {
     this.drawingBufferWidth = targetW;
     this.drawingBufferHeight = targetH;
 
-    if (!this.destinationTarget) {
-      perfMark('mybi:target-alloc-start');
-      this.destinationTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat,
-        type: THREE.UnsignedByteType,
-        depthBuffer: true,
-        stencilBuffer: false,
-      });
-      this.destinationTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
-      this.untrackDestinationTarget = this.webgl.trackRenderTarget(this.destinationTarget);
-      this.renderTargetReallocations += 1;
-      perfMark('mybi:target-alloc-end');
-      perfMeasure('mybi:target-alloc', 'mybi:target-alloc-start', 'mybi:target-alloc-end');
-    } else if (this.destinationTarget.width !== targetW || this.destinationTarget.height !== targetH) {
-      this.destinationTarget.setSize(targetW, targetH);
-      this.renderTargetReallocations += 1;
-    }
+    perfMark('mybi:target-alloc-start');
+    const acquired = this.studioWorld.acquireTransitionTarget(targetW, targetH);
+    this.destinationTarget = acquired.target;
+    if (acquired.reallocated) this.renderTargetReallocations += 1;
+    perfMark('mybi:target-alloc-end');
+    perfMeasure('mybi:target-alloc', 'mybi:target-alloc-start', 'mybi:target-alloc-end');
 
     if (!this.pipeline) {
       perfMark('mybi:pipeline-init-start');
@@ -263,9 +253,7 @@ export class TransitionController {
   }
 
   private releaseTransientTargets() {
-    this.untrackDestinationTarget?.();
-    this.untrackDestinationTarget = null;
-    this.destinationTarget?.dispose();
+    // Persistent transition target is owned by StudioWorld to avoid reallocation churn.
     this.destinationTarget = null;
   }
 
@@ -281,6 +269,7 @@ export class TransitionController {
     if (this.disposed || this.isLockedForExplore()) return;
 
     perfMark('mybi:prepare-start');
+    this.studioWorld.setWarmupPaused(true);
     const sessionToken = ++this.activeSessionToken;
     this.state = 'PREPARING';
     this.progress = 0;
@@ -333,7 +322,7 @@ export class TransitionController {
 
       // Pre-compile destination pipeline shaders only if room configuration hasn't already warmed.
       perfMark('mybi:compile-start');
-      await this.studioWorld.warmShadersForCamera(this.transitionCamera);
+      await this.studioWorld.warmShadersForCamera(this.transitionCamera, request.roomId);
       perfMark('mybi:compile-end');
       perfMeasure('mybi:compile', 'mybi:compile-start', 'mybi:compile-end');
 
@@ -347,6 +336,10 @@ export class TransitionController {
       this.progress = 0;
       this.approachFrameCount = 0;
       this.recordedFirstCameraMove = false;
+      this.adaptiveTransitionScale = 1;
+      this.slowApproachFrames = 0;
+      this.fastApproachFrames = 0;
+      this.pipeline?.setTransitionScale(1);
       this.webgl.resetFrameClock();
 
       if (this.webgl.reducedMotion) {
@@ -525,6 +518,20 @@ export class TransitionController {
       const updateReflection = this.scrubProgress !== null || u >= 0.72 || (this.approachFrameCount % 2 === 0);
       this.approachFrameCount += 1;
 
+      // Hysteresis-guarded adaptive transition resolution (restores 1.0 cleanly before crossover).
+      if (u >= 0.72 || this.scrubProgress !== null) {
+        this.adaptiveTransitionScale = 1;
+      } else if (this.lastFrameDurationMs > 18.5) {
+        this.slowApproachFrames += 1;
+        this.fastApproachFrames = 0;
+        if (this.slowApproachFrames >= 3) this.adaptiveTransitionScale = 0.85;
+      } else if (this.lastFrameDurationMs > 0 && this.lastFrameDurationMs < 13.0) {
+        this.fastApproachFrames += 1;
+        this.slowApproachFrames = 0;
+        if (this.fastApproachFrames >= 6) this.adaptiveTransitionScale = 1;
+      }
+      this.pipeline.setTransitionScale(this.adaptiveTransitionScale);
+
       this.studioWorld.prepareRender('destination', this.lockedRoomId, reflectionStrength);
       this.pipeline.setEffectScales({ bloomScale, vignetteScale });
       this.pipeline.render(
@@ -613,6 +620,7 @@ export class TransitionController {
     }
 
     const claimedPipeline = this.pipeline ?? this.studioWorld.acquirePipeline();
+    claimedPipeline.setTransitionScale(1);
     this.unsubscribeForeground?.();
     this.unsubscribeForeground = null;
     this.releaseTransientTargets();
@@ -645,6 +653,7 @@ export class TransitionController {
     this.progress = Math.min(1, this.transitionElapsed / this.durationSeconds);
     if (this.progress >= 1) {
       this.state = 'DESTINATION';
+      this.studioWorld.setWarmupPaused(false);
       perfMark('mybi:transition-complete');
       perfMeasure('mybi:total-explore-to-complete', 'mybi:explore-click', 'mybi:transition-complete');
     }
@@ -653,6 +662,7 @@ export class TransitionController {
   completeDestinationImmediate() {
     this.progress = 1;
     this.state = 'DESTINATION';
+    this.studioWorld.setWarmupPaused(false);
   }
 
   scrubTo(progress: number) {
@@ -669,6 +679,7 @@ export class TransitionController {
 
   cancelToIdle() {
     this.activeSessionToken += 1;
+    this.studioWorld.setWarmupPaused(false);
     this.state = 'IDLE';
     this.progress = 0;
     this.transitionElapsed = 0;
@@ -710,6 +721,8 @@ export class TransitionController {
       canvasElement: this.webgl.canvas,
       rendererCreationCount: stats.rendererCreations,
       lastFrameDurationMs: this.lastFrameDurationMs,
+      gpuFrameMs: this.webgl.getLastGpuFrameMs(),
+      adaptiveScale: this.adaptiveTransitionScale,
       lastPipelinePassCount: this.studioWorld.acquirePipeline().getLastRenderPassCount(),
       rendererInfo: {
         calls: this.studioWorld.acquirePipeline().getLastDrawStats().calls || this.webgl.renderer.info.render.calls,
