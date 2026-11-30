@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import gsap from 'gsap';
-import { RenderPipeline } from './digitalExperience/core/RenderPipeline';
+import type { RenderPipeline } from './digitalExperience/core/RenderPipeline';
 import { digitalSceneConfig, type StudioRoomId } from './digitalScene/config';
 import { applyDestinationStudioCamera } from './studioWorld/StudioWorldCamera';
 import { acquireStudioWorld } from './studioWorld/StudioWorldManager';
@@ -21,9 +21,6 @@ export async function mountDigitalScene(
   webgl: StudioWebGLController,
   initialRoom: StudioRoomId = 'marketing',
 ): Promise<DigitalSceneController> {
-  // Yield one microtask so React StrictMode's synchronous double-mount aborts
-  // pass 1 cleanly before claiming the pre-compiled transition handoff/pipeline.
-  await Promise.resolve();
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(pointer: coarse), (max-width: 767px)').matches;
@@ -37,13 +34,14 @@ export async function mountDigitalScene(
     await studioWorld.ensureRoomReady(initialRoom);
   }
   if (signal.aborted) {
-    handoff?.pipeline.dispose();
     throw abortError();
   }
 
   let activeRoomId: StudioRoomId = initialRoom;
   let camera: THREE.PerspectiveCamera | undefined = handoff?.camera;
-  let pipeline: RenderPipeline | undefined = handoff?.pipeline;
+  // Persistent RenderPipeline owned by StudioWorld so React StrictMode remounts
+  // and route adoption reuse the exact same pre-compiled targets without disposal.
+  const pipeline: RenderPipeline = handoff?.pipeline ?? studioWorld.acquirePipeline();
   let unregisterScene: (() => void) | undefined;
   let unsubscribeForeground: (() => void) | undefined;
   let cameraTween: gsap.core.Tween | undefined;
@@ -151,7 +149,7 @@ export async function mountDigitalScene(
     window.removeEventListener('pointermove', onPointerMove);
     window.removeEventListener('pointerleave', onPointerLeave);
     unsubscribeForeground?.();
-    pipeline?.dispose();
+    // Shared StudioWorld & RenderPipeline persist across StrictMode remounts and route changes.
     const normalizedPath = window.location.pathname.replace(/\/index\.html$/, '/').replace(/\/?$/, '/');
     const stillInStudio =
       normalizedPath === '/services/' ||
@@ -166,7 +164,6 @@ export async function mountDigitalScene(
     ) {
       transitionController.cancelToIdle();
     }
-    // Shared StudioWorld persists across route changes; never dispose it here.
   }
 
   function dispose() {
@@ -232,22 +229,14 @@ export async function mountDigitalScene(
         digitalSceneConfig.camera.near,
         digitalSceneConfig.camera.far,
       );
+      applyCamera();
     }
 
-    if (!pipeline) {
-      pipeline = new RenderPipeline(webgl.renderer, {
-        mobile,
-        floorY: digitalSceneConfig.floor.y,
-        reflectionMaterial: studioWorld.room.floorMaterial,
-        reflectionExclusions: studioWorld.room.reflectionExclusions,
-        trackRenderTarget: target => webgl.trackRenderTarget(target),
-      });
-      studioWorld.getCleanForegroundRoots().forEach(root => pipeline?.addCleanForeground(root));
-    }
+    studioWorld.getCleanForegroundRoots().forEach(root => pipeline.addCleanForeground(root));
 
     unsubscribeForeground = studioWorld.onForegroundLoaded(root => {
       if (disposed) return;
-      pipeline?.addCleanForeground(root);
+      pipeline.addCleanForeground(root);
       webgl.renderImmediate('studio');
     });
 
@@ -264,7 +253,6 @@ export async function mountDigitalScene(
       window.addEventListener('pointerleave', onPointerLeave);
     }
 
-    applyCamera();
     studioWorld.setMotionEnabled(!reducedMotion);
 
     unregisterScene = webgl.registerScene({

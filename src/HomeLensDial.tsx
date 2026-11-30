@@ -50,9 +50,9 @@ export default function HomeLensDial({
         module.mountHomeLensScene(host.current!, controller.signal, webgl, {
           deferReveal,
           onNavigate: path => onNavigateRef.current?.(path),
-          onTransitionStart: path => {
+          onTransitionStart: path => onTransitionStartRef.current?.(path),
+          onApproachStart: () => {
             setTransitioning(true);
-            return onTransitionStartRef.current?.(path);
           },
           onTransitionFailed: () => {
             setTransitioning(false);

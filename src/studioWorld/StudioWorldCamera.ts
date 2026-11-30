@@ -23,30 +23,30 @@ export function applyPortalPreviewCamera(
   const { hub } = digitalSceneConfig;
   const cfg = digitalSceneConfig.rooms[roomId];
 
-  // Wide 360-degree orbital sweep + interactive cursor look around the studio hub.
-  const orbitYaw = Math.sin(elapsed * 0.42) * 0.34 + pointerX * 0.34;
+  // Subtle breathing parallax around the true destination hero framing so scale & horizon match.
+  const orbitYaw = Math.sin(elapsed * 0.42) * 0.14 + pointerX * 0.18;
   const forwardX = Math.sin(cfg.yaw + orbitYaw);
   const forwardZ = -Math.cos(cfg.yaw + orbitYaw);
   const rightX = Math.cos(cfg.yaw + orbitYaw);
   const rightZ = Math.sin(cfg.yaw + orbitYaw);
 
-  const lateralArc = Math.sin(elapsed * 0.42) * 0.85 + pointerX * 0.55;
-  const camY = cfg.cameraY + 0.16 + Math.sin(elapsed * 0.31) * 0.12 - pointerY * 0.18;
-  const targetY = cfg.targetY + 0.04 + pointerY * 0.14;
+  const lateralArc = Math.sin(elapsed * 0.42) * 0.34 + pointerX * 0.30;
+  const camY = cfg.cameraY + 0.04 + Math.sin(elapsed * 0.31) * 0.05 - pointerY * 0.12;
+  const targetY = cfg.targetY + pointerY * 0.10;
 
   camera.position.set(
-    hub[0] + rightX * lateralArc - forwardX * 0.45,
+    hub[0] + rightX * lateralArc - forwardX * 0.14,
     camY,
-    hub[2] + rightZ * lateralArc - forwardZ * 0.45,
+    hub[2] + rightZ * lateralArc - forwardZ * 0.14,
   );
   lookAtTarget.set(
-    hub[0] + Math.sin(cfg.yaw) * cfg.distance + rightX * (Math.sin(elapsed * 0.38) * 0.28),
+    hub[0] + Math.sin(cfg.yaw) * cfg.distance + rightX * (Math.sin(elapsed * 0.38) * 0.14),
     targetY,
-    hub[2] - Math.cos(cfg.yaw) * cfg.distance + rightZ * (Math.sin(elapsed * 0.38) * 0.28),
+    hub[2] - Math.cos(cfg.yaw) * cfg.distance + rightZ * (Math.sin(elapsed * 0.38) * 0.14),
   );
   camera.lookAt(lookAtTarget);
 
-  const targetFov = mobile ? 54 : 50;
+  const targetFov = mobile ? 50 : 44;
   if (Math.abs(camera.fov - targetFov) > 0.01) {
     camera.fov = targetFov;
     camera.updateProjectionMatrix();

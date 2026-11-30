@@ -48,6 +48,7 @@ export async function loadWeddingsEventsSet(
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
+  const solidMaterialCache = new Map<THREE.Material, THREE.Material>();
 
   model.traverse(node => {
     if (!(node instanceof THREE.Mesh)) return;
@@ -57,7 +58,11 @@ export async function loadWeddingsEventsSet(
 
     const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
     const solidMaterials = sourceMaterials.map(source => {
+      const existing = solidMaterialCache.get(source);
+      if (existing) return existing;
+
       const material = source.clone();
+      solidMaterialCache.set(source, material);
       materials.add(material);
       for (const value of Object.values(material)) {
         if (value instanceof THREE.Texture) textures.add(value);

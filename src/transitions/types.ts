@@ -60,6 +60,13 @@ export interface TransitionDiagnosticsSnapshot {
   canvasElement: HTMLCanvasElement;
   rendererCreationCount: number;
   lastFrameDurationMs: number;
+  lastPipelinePassCount: number;
+  rendererInfo: {
+    calls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+  };
   routeCommitFrame: number | null;
   firstDestinationFrame: number | null;
 }

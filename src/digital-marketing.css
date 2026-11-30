@@ -385,6 +385,11 @@ body:has(.digital-marketing-page) {
   animation: studio-room-name-in .7s .28s cubic-bezier(.22, .61, .36, 1) both;
 }
 
+.digital-marketing-page--handover .studio-room-name {
+  animation-delay: 0s;
+  animation-duration: .42s;
+}
+
 .studio-room-name span {
   color: rgba(229, 228, 226, .9);
   font: 400 clamp(16px, 1.55vw, 25px)/1.1 'DM Sans', sans-serif;

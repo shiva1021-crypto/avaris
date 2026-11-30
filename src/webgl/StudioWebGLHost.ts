@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { perfMark, perfMeasure } from '../transitions/perfMarks';
 import type {
   StudioWebGLContextStats,
   StudioWebGLController,
@@ -42,6 +43,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const contextRestoreListeners = new Set<(renderer: THREE.WebGLRenderer) => void>();
   const scenes = new Map<StudioWebGLSceneId, StudioWebGLSceneRegistration>();
   let activeSceneId: StudioWebGLSceneId | null = null;
+  let handoverTargetId: StudioWebGLSceneId | null = null;
 
   let animationFrame = 0;
   let lastFrameTime = performance.now();
@@ -95,11 +97,14 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
 
   function getSharedRoomEnvironment(): THREE.WebGLRenderTarget {
     if (!sharedRoomEnv) {
+      perfMark('mybi:pmrem-start');
       const roomEnv = new RoomEnvironment();
       const pmrem = new THREE.PMREMGenerator(renderer);
       sharedRoomEnv = pmrem.fromScene(roomEnv, 0.04);
       roomEnv.dispose();
       pmrem.dispose();
+      perfMark('mybi:pmrem-end');
+      perfMeasure('mybi:pmrem', 'mybi:pmrem-start', 'mybi:pmrem-end');
     }
     return sharedRoomEnv;
   }
@@ -179,6 +184,11 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     if (disposed) return;
     if (id !== null && !scenes.has(id)) return;
 
+    if (id !== null && handoverTargetId === id) {
+      handoverTargetId = null;
+    } else if (id === null) {
+      handoverTargetId = null;
+    }
     activeSceneId = id;
     updateCanvasTelemetry();
 
@@ -198,6 +208,15 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       stopLoop();
       renderFrame(0, false);
     }
+  }
+
+  function beginHandover(targetId: StudioWebGLSceneId) {
+    if (disposed) return;
+    handoverTargetId = targetId;
+  }
+
+  function resetFrameClock() {
+    lastFrameTime = performance.now();
   }
 
   function registerScene(scene: StudioWebGLSceneRegistration): () => void {
@@ -230,7 +249,11 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
         activeSceneId = null;
         updateCanvasTelemetry();
         stopLoop();
-        mountCanvasToScene(null);
+        // Keep the rendered destination frame visible on-screen during route handover
+        // instead of parking/hiding <canvas> into a black flash gap.
+        if (!handoverTargetId || handoverTargetId === scene.id) {
+          mountCanvasToScene(null);
+        }
       }
       scene.dispose(!disposed);
     };
@@ -393,6 +416,8 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     },
     registerScene,
     activateScene,
+    beginHandover,
+    resetFrameClock,
     renderImmediate,
     requestResize,
     getSharedRoomEnvironment,

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { perfMark, perfMeasure } from '../transitions/perfMarks';
 import { loadCachedBinary } from './assetCache';
 import { digitalSceneConfig } from './config';
 
@@ -17,11 +18,17 @@ export async function loadBrandFilmsSet(
 ): Promise<BrandFilmsHandle> {
   if (signal.aborted) throw new DOMException('Brand films scene load aborted', 'AbortError');
   const config = digitalSceneConfig.brandFilms;
+  perfMark('mybi:bf-fetch-start');
   const buffer = await loadCachedBinary(config.headphonesUrl);
+  perfMark('mybi:bf-fetch-end');
+  perfMeasure('mybi:brand-films-fetch', 'mybi:bf-fetch-start', 'mybi:bf-fetch-end');
   if (signal.aborted) throw new DOMException('Brand films scene load aborted', 'AbortError');
 
+  perfMark('mybi:bf-parse-start');
   const loader = new GLTFLoader();
   const gltf = await loader.parseAsync(buffer, '');
+  perfMark('mybi:bf-parse-end');
+  perfMeasure('mybi:brand-films-parse', 'mybi:bf-parse-start', 'mybi:bf-parse-end');
   if (signal.aborted) throw new DOMException('Brand films scene load aborted', 'AbortError');
 
   const root = new THREE.Group();
@@ -49,6 +56,7 @@ export async function loadBrandFilmsSet(
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
+  const tunedMaterialCache = new Map<THREE.Material, THREE.Material>();
   model.traverse(node => {
     if (!(node instanceof THREE.Mesh)) return;
     node.castShadow = true;
@@ -56,7 +64,11 @@ export async function loadBrandFilmsSet(
     geometries.add(node.geometry);
     const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
     const tuned = sourceMaterials.map(source => {
+      const existing = tunedMaterialCache.get(source);
+      if (existing) return existing;
+
       const material = source.clone();
+      tunedMaterialCache.set(source, material);
       materials.add(material);
       for (const value of Object.values(material)) {
         if (value instanceof THREE.Texture) textures.add(value);

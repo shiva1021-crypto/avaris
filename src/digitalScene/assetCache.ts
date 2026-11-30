@@ -84,7 +84,7 @@ export function loadCachedBinary(
       onProgress?.(received, received, false);
     }
 
-    await writeCached(url, buffer, response.headers.get('content-type'));
+    void writeCached(url, buffer, response.headers.get('content-type'));
     return buffer;
   })();
 

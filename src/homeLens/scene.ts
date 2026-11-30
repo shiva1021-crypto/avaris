@@ -23,6 +23,7 @@ import {
 import { createPortalProjectionMaterial } from '../transitions/shaders/portalProjection';
 import type { LensApertureRefs } from '../transitions/LensPortalTransition';
 import { acquireTransitionController } from '../transitions/TransitionController';
+import { perfMark } from '../transitions/perfMarks';
 
 const BASE_EXPOSURE = 1.18;
 
@@ -90,6 +91,7 @@ export interface HomeLensMountOptions {
   deferReveal?: boolean;
   onNavigate?: (path: string) => void;
   onTransitionStart?: (path: string) => Promise<void> | void;
+  onApproachStart?: () => void;
   onTransitionFailed?: () => void;
 }
 
@@ -340,6 +342,7 @@ export async function mountHomeLensScene(
 
   function explore(path?: string) {
     if (transitionController.isLockedForExplore() || disposed) return;
+    perfMark('mybi:explore-click');
     transitionCommitted = false;
 
     const matchedPreview = path
@@ -370,6 +373,9 @@ export async function mountHomeLensScene(
       portalCamera: livePortal.camera,
       homeCamera: camera,
       prepareRoute: () => Promise.resolve(options.onTransitionStart?.(targetPath)),
+      onApproachStart: () => {
+        options.onApproachStart?.();
+      },
       onCommitRoute: commitNavigation,
       onFailed: () => {
         setDiagnosticLockedDestination(null);
@@ -399,20 +405,22 @@ export async function mountHomeLensScene(
       livePortal?.setPointer(pointerX, pointerY);
 
       if (!prefersReducedMotion) {
-        irisCyclePhase = sceneElapsed * 1.45;
+        // Start slightly open on boot and lift the cosine duty cycle so the iris
+        // never lingers shut for seconds while cycling between rooms.
+        irisCyclePhase = sceneElapsed * 1.45 + 0.65;
         const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
-        const easedIris = cycle * cycle * (3 - 2 * cycle);
+        const easedIris = Math.pow(cycle, 0.58);
         openAction.paused = true;
         openAction.time = openDuration * (0.04 + 0.88 * easedIris);
 
         const cycleIndex = Math.floor(irisCyclePhase / (Math.PI * 2)) % CYCLE_ORDER.length;
         currentCyclePage = CYCLE_ORDER[cycleIndex];
         setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
-        const portalAlpha = easedIris > 0.035 ? Math.min(1, (easedIris - 0.035) / 0.14) : 0;
+        const portalAlpha = easedIris > 0.025 ? Math.min(1, (easedIris - 0.025) / 0.12) : 0;
         previewMaterial.uniforms.previewOpacity.value = portalAlpha;
         previewMaterial.uniforms.detailZoom.value = 0;
         previewMaterial.uniforms.uProjectionAlignment.value = 0;
-        previewMaterial.uniforms.uColorBlend.value = 0;
+        previewMaterial.uniforms.uTargetAspect.value = 1;
         previewDisc.visible = portalAlpha > 0.005;
 
         if (portalAlpha > 0.005) {
@@ -420,8 +428,10 @@ export async function mountHomeLensScene(
             livePortal.setRoom(currentCyclePage);
             livePortal.renderPortal(delta, globalElapsed);
             previewMaterial.uniforms.previewMap.value = livePortal.texture;
+            previewMaterial.uniforms.uNeedsEncode.value = 0;
           } else {
             previewMaterial.uniforms.previewMap.value = previewTextures[currentCyclePage];
+            previewMaterial.uniforms.uNeedsEncode.value = 1;
           }
         }
       } else {
@@ -429,10 +439,14 @@ export async function mountHomeLensScene(
         previewMaterial.uniforms.previewOpacity.value = 0.92;
         previewMaterial.uniforms.detailZoom.value = 0;
         previewMaterial.uniforms.uProjectionAlignment.value = 0;
-        previewMaterial.uniforms.uColorBlend.value = 0;
-        previewMaterial.uniforms.previewMap.value = livePortal?.isReady()
-          ? livePortal.texture
-          : previewTextures['business-marketing'];
+        previewMaterial.uniforms.uTargetAspect.value = 1;
+        if (livePortal?.isReady()) {
+          previewMaterial.uniforms.previewMap.value = livePortal.texture;
+          previewMaterial.uniforms.uNeedsEncode.value = 0;
+        } else {
+          previewMaterial.uniforms.previewMap.value = previewTextures['business-marketing'];
+          previewMaterial.uniforms.uNeedsEncode.value = 1;
+        }
         previewDisc.visible = true;
       }
 
@@ -469,30 +483,22 @@ export async function mountHomeLensScene(
         livePortal.setRoom(lockedPreviewId);
         livePortal.renderPortal(delta, globalElapsed, true);
         previewMaterial.uniforms.previewMap.value = livePortal.texture;
+        previewMaterial.uniforms.uNeedsEncode.value = 0;
       } else {
         previewMaterial.uniforms.previewMap.value = previewTextures[lockedPreviewId];
+        previewMaterial.uniforms.uNeedsEncode.value = 1;
       }
+      previewMaterial.uniforms.uTargetAspect.value = 1;
+      previewMaterial.uniforms.uProjectionAlignment.value = 0;
       previewDisc.visible = true;
       return;
     }
 
-    // APPROACH or CROSSOVER: render live portal before destination target if needed, then step transition.
-    if (
-      activePhase === 'APPROACH' &&
-      transitionController.getLastColorBlend() < 0.999 &&
-      livePortal?.isReady() &&
-      livePortal.hasRoomReady(lockedPreviewId)
-    ) {
-      livePortal.setRoom(lockedPreviewId);
-      livePortal.renderPortal(delta, globalElapsed, true, transitionController.getTransitionCamera());
-      previewMaterial.uniforms.previewMap.value = livePortal.texture;
-    }
-
-    // Estimate lens & iris openness smoothly for exact current progress before measuring aperture.
-    const roughU = Math.min(0.9, transitionController.getDiagnostics().elapsedTransitionTime / transitionController.getDuration());
-    const roughAlign = Math.max(0, Math.min(1, roughU / 0.22));
+    // APPROACH or CROSSOVER: render ONLY the single authoritative destination target (no livePortal duplicate pass).
+    const roughU = Math.min(0.95, transitionController.getDiagnostics().elapsedTransitionTime / transitionController.getDuration());
+    const roughAlign = Math.max(0, Math.min(1, roughU / 0.24));
     const alignS = roughAlign * roughAlign * (3 - 2 * roughAlign);
-    const roughIris = Math.max(0, Math.min(1, roughU / 0.2));
+    const roughIris = Math.max(0, Math.min(1, roughU / 0.22));
     const irisS = roughIris * roughIris * (3 - 2 * roughIris);
 
     lensHolder.scale.setScalar(baseScale);
@@ -513,13 +519,15 @@ export async function mountHomeLensScene(
     previewMaterial.uniforms.previewOpacity.value = 1;
     previewMaterial.uniforms.detailZoom.value = frameOut.detailZoom;
     previewMaterial.uniforms.uProjectionAlignment.value = frameOut.projectionAlignment;
-    previewMaterial.uniforms.uColorBlend.value = frameOut.colorBlend;
     previewMaterial.uniforms.uDrawingBufferResolution.value.set(
       frameOut.drawingBufferWidth,
       frameOut.drawingBufferHeight,
     );
+    previewMaterial.uniforms.uTargetAspect.value =
+      frameOut.drawingBufferWidth / Math.max(1, frameOut.drawingBufferHeight);
     if (frameOut.destinationTexture) {
-      previewMaterial.uniforms.alignedDestMap.value = frameOut.destinationTexture;
+      previewMaterial.uniforms.previewMap.value = frameOut.destinationTexture;
+      previewMaterial.uniforms.uNeedsEncode.value = 0;
     }
   }
 
@@ -599,15 +607,24 @@ export async function mountHomeLensScene(
       window.removeEventListener('pointerleave', onPointerLeave);
     }
     signal.removeEventListener('abort', dispose);
-    disposeModel(model);
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
-    Object.values(previewTextures).forEach(texture => texture.dispose());
-    livePortal?.dispose();
-    previewGeometry.dispose();
-    previewMaterial.dispose();
-    scene.environment = null;
-    scene.clear();
+    const releaseGpuMemory = () => {
+      disposeModel(model);
+      Object.values(previewTextures).forEach(texture => texture.dispose());
+      livePortal?.dispose();
+      previewGeometry.dispose();
+      previewMaterial.dispose();
+      scene.environment = null;
+      scene.clear();
+    };
+    // Defer heavy GLB geometry/texture disposal briefly past route handover so the
+    // first destination UI paint renders immediately with zero frame hitch.
+    if (activePhase === 'CROSSOVER' || activePhase === 'SETTLING' || activePhase === 'DESTINATION') {
+      window.setTimeout(releaseGpuMemory, 80);
+    } else {
+      releaseGpuMemory();
+    }
   }
 
   function dispose() {

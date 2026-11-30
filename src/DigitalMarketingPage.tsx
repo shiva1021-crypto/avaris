@@ -5,6 +5,7 @@ import type { StudioRoomId } from './digitalScene/config';
 import type { DigitalSceneController } from './digitalScene';
 import { useStudioWebGL } from './webgl/StudioWebGLProvider';
 import { pages } from './pages';
+import { perfMark, perfMeasure } from './transitions/perfMarks';
 import './digital-marketing.css';
 
 type MountDigitalSceneFn = typeof import('./digitalScene').mountDigitalScene;
@@ -226,7 +227,8 @@ export default function DigitalMarketingPage({
     try { return sessionStorage.getItem('avaris-lens-transition') === '1'; }
     catch { return false; }
   });
-  const [status, setStatus] = useState<SceneStatus>('loading');
+  const isOpticalHandover = suppressArrivalVeil && Boolean(getHost());
+  const [status, setStatus] = useState<SceneStatus>(() => (isOpticalHandover ? 'ready' : 'loading'));
 
   const activeMeta = ROOM_META[room];
   const currentPage = pages.find(page => page.path === activeMeta.path);
@@ -440,6 +442,7 @@ export default function DigitalMarketingPage({
   useLayoutEffect(() => {
     const sceneHost = host.current;
     if (!sceneHost) return;
+    perfMark('mybi:dest-mount');
     const controller = new AbortController();
     let cancelled = false;
 
@@ -456,6 +459,8 @@ export default function DigitalMarketingPage({
         if (cancelled || !mounted) return;
         sceneController.current = mounted;
         if (activeRoom.current !== initialRoom) mounted.setRoom(activeRoom.current, true);
+        perfMark('mybi:dest-ready');
+        perfMeasure('mybi:mount-to-ready', 'mybi:dest-mount', 'mybi:dest-ready');
         setStatus('ready');
       })
       .catch(error => {
@@ -486,7 +491,7 @@ export default function DigitalMarketingPage({
       ? `${activeMeta.pageTitle} studio environment ready.`
       : 'The cinematic studio environment could not load. A static studio view is shown.';
 
-  return <main ref={page} className={`digital-marketing-page ${status === 'ready' ? 'digital-marketing-page--canvas-ready' : ''} digital-room--${room} digital-settled--${settledRoom} has-scroll-content ${turning ? `is-turning turn-${turnDirection}` : ''}`}>
+  return <main ref={page} className={`digital-marketing-page ${status === 'ready' ? 'digital-marketing-page--canvas-ready' : ''} ${isOpticalHandover ? 'digital-marketing-page--handover' : ''} digital-room--${room} digital-settled--${settledRoom} has-scroll-content ${turning ? `is-turning turn-${turnDirection}` : ''}`}>
     <section className="digital-hero" aria-label="Business Marketing interactive studio">
       <div className="digital-hero-fade digital-environment" aria-hidden="true" />
       <div className="digital-hero-fade digital-atmosphere" aria-hidden="true" />

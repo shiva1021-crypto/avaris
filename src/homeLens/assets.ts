@@ -27,21 +27,20 @@ export interface PreloadedHomeLensAssets {
 
 const CACHE_NAME = 'mybi-home-lens-assets-v3';
 
-// Option A Stage 1 assets: homepage lens + lightweight core destination rooms.
+// Stage 1 assets: homepage lens + lightweight default room (`marketing`) only so initial boot stays fast.
 const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [
   { url: digitalSceneConfig.character.url, estimatedBytes: 3_720_000 },
   { url: digitalSceneConfig.globe.mask, estimatedBytes: 8_300 },
-  { url: digitalSceneConfig.weddingsEvents.modelUrl, estimatedBytes: 4_350_000 },
-  { url: digitalSceneConfig.aboutChair.modelUrl, estimatedBytes: 2_240_000 },
 ];
 
-// Option A Stage 2 background warm-up (heavy Brand Films models, non-blocking).
+// Stage 2 background warm-up (remaining rooms, loaded progressively after homepage ready).
 const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
   digitalSceneConfig.brandFilms.headphonesUrl,
-  digitalSceneConfig.brandFilms.studioLightUrl,
   digitalSceneConfig.brandFilms.screens.left,
   digitalSceneConfig.brandFilms.screens.upperRight,
   digitalSceneConfig.brandFilms.screens.lowerRight,
+  digitalSceneConfig.weddingsEvents.modelUrl,
+  digitalSceneConfig.aboutChair.modelUrl,
 ];
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
@@ -230,10 +229,10 @@ async function fetchBinaryWithProgress(
 export function warmBackgroundStudioAssets() {
   if (backgroundWarmStarted) return;
   backgroundWarmStarted = true;
-  // Defer heavy destination warm-up until the homepage hero animation stabilizes.
+  // Begin warming secondary rooms shortly after homepage readiness settles.
   window.setTimeout(() => {
     STAGE2_BACKGROUND_URLS.forEach(url => preloadCachedBinary(url));
-  }, 4500);
+  }, 400);
 }
 
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {

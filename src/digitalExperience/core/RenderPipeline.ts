@@ -15,39 +15,57 @@ interface PipelineOptions {
   trackRenderTarget?: (target: THREE.WebGLRenderTarget) => () => void;
 }
 
-function createTarget(depthBuffer = false) {
+function createTarget(depthBuffer = false, linear = false) {
   const target = new THREE.WebGLRenderTarget(1, 1, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
     format: THREE.RGBAFormat,
-    type: THREE.UnsignedByteType,
+    type: linear ? THREE.HalfFloatType : THREE.UnsignedByteType,
     depthBuffer,
     stencilBuffer: false,
   });
-  target.texture.colorSpace = THREE.SRGBColorSpace;
+  target.texture.colorSpace = linear ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace;
   return target;
 }
 
-export class RenderPipeline {
-  readonly normalTexture: THREE.Texture;
+const foregroundMergeFragmentShader = `
+  uniform sampler2D uBase;
+  uniform sampler2D uForeground;
+  varying vec2 vUv;
 
+  void main() {
+    vec4 fg = texture2D(uForeground, vUv);
+    if (fg.a <= 0.001) {
+      gl_FragColor = texture2D(uBase, vUv);
+      return;
+    }
+    gl_FragColor = vec4(fg.rgb, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    vec3 fgEncoded = gl_FragColor.rgb;
+    vec3 baseEncoded = texture2D(uBase, vUv).rgb;
+    gl_FragColor = vec4(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), 1.0);
+  }
+`;
+
+export class RenderPipeline {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly mobile: boolean;
   private readonly floorY: number;
   private readonly reflectionMaterial: ReflectiveFloorMaterial;
   private readonly reflectionExclusions: THREE.Object3D[];
   private readonly sceneTarget = createTarget(true);
-  private readonly normalTarget = createTarget(true);
   private readonly reflectionRaw = createTarget(true);
   private readonly reflectionBlurA = createTarget();
   private readonly reflectionBlurB = createTarget();
   private readonly bloomRaw = createTarget();
   private readonly bloomBlurA = createTarget();
   private readonly bloomBlurB = createTarget();
+  private compositeTempTarget: THREE.WebGLRenderTarget | null = null;
+  private foregroundTarget: THREE.WebGLRenderTarget | null = null;
   private readonly passScene = new THREE.Scene();
   private readonly passCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly passQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
-  private readonly normalMaterial = new THREE.MeshNormalMaterial();
   private readonly cleanForeground: THREE.Object3D[] = [];
   private readonly mirrorCamera = new THREE.PerspectiveCamera();
   private readonly reflectorPosition = new THREE.Vector3();
@@ -102,6 +120,17 @@ export class RenderPipeline {
     depthTest: false,
     depthWrite: false,
   });
+  private readonly foregroundMergeMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uBase: { value: null },
+      uForeground: { value: null },
+    },
+    vertexShader: fullscreenVertexShader,
+    fragmentShader: foregroundMergeFragmentShader,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: true,
+  });
 
   private width = 1;
   private height = 1;
@@ -109,6 +138,11 @@ export class RenderPipeline {
   private reflectionHeight = 1;
   private bloomWidth = 1;
   private bloomHeight = 1;
+  private hasReflectionTexture = false;
+  private lastPassCount = 0;
+  private lastDrawCalls = 0;
+  private lastTriangles = 0;
+  private readonly trackTargetFn?: (target: THREE.WebGLRenderTarget) => () => void;
   private readonly savedClearColor = new THREE.Color();
   private readonly savedViewport = new THREE.Vector4();
   private readonly savedScissor = new THREE.Vector4();
@@ -120,14 +154,13 @@ export class RenderPipeline {
     this.floorY = options.floorY;
     this.reflectionMaterial = options.reflectionMaterial;
     this.reflectionExclusions = options.reflectionExclusions;
-    this.normalTexture = this.normalTarget.texture;
+    this.trackTargetFn = options.trackRenderTarget;
     this.passQuad.frustumCulled = false;
     this.passScene.add(this.passQuad);
 
     if (options.trackRenderTarget) {
       [
         this.sceneTarget,
-        this.normalTarget,
         this.reflectionRaw,
         this.reflectionBlurA,
         this.reflectionBlurB,
@@ -138,6 +171,38 @@ export class RenderPipeline {
         this.untrackCallbacks.push(options.trackRenderTarget!(target));
       });
     }
+  }
+
+  private ensureForegroundMergeTargets() {
+    if (!this.compositeTempTarget) {
+      this.compositeTempTarget = createTarget(false, false);
+      this.compositeTempTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      this.compositeTempTarget.setSize(this.width, this.height);
+      if (this.trackTargetFn) this.untrackCallbacks.push(this.trackTargetFn(this.compositeTempTarget));
+    }
+    if (!this.foregroundTarget) {
+      this.foregroundTarget = createTarget(true, true);
+      this.foregroundTarget.setSize(this.width, this.height);
+      if (this.trackTargetFn) this.untrackCallbacks.push(this.trackTargetFn(this.foregroundTarget));
+    }
+  }
+
+  getLastRenderPassCount(): number {
+    return this.lastPassCount;
+  }
+
+  getLastDrawStats(): { calls: number; triangles: number } {
+    return { calls: this.lastDrawCalls, triangles: this.lastTriangles };
+  }
+
+  async warmUp(scene: THREE.Scene, camera: THREE.PerspectiveCamera, includeForeground = false): Promise<void> {
+    if (includeForeground) {
+      this.ensureForegroundMergeTargets();
+    }
+    await Promise.all([
+      this.renderer.compileAsync(scene, camera),
+      this.renderer.compileAsync(this.passScene, this.passCamera),
+    ]);
   }
 
   addCleanForeground(object: THREE.Object3D) {
@@ -183,13 +248,14 @@ export class RenderPipeline {
     this.bloomHeight = Math.max(1, Math.round(this.height * bloomScale));
 
     this.sceneTarget.setSize(this.width, this.height);
-    this.normalTarget.setSize(this.width, this.height);
     this.reflectionRaw.setSize(this.reflectionWidth, this.reflectionHeight);
     this.reflectionBlurA.setSize(this.reflectionWidth, this.reflectionHeight);
     this.reflectionBlurB.setSize(this.reflectionWidth, this.reflectionHeight);
     this.bloomRaw.setSize(this.bloomWidth, this.bloomHeight);
     this.bloomBlurA.setSize(this.bloomWidth, this.bloomHeight);
     this.bloomBlurB.setSize(this.bloomWidth, this.bloomHeight);
+    this.compositeTempTarget?.setSize(this.width, this.height);
+    this.foregroundTarget?.setSize(this.width, this.height);
     this.compositeMaterial.uniforms.uResolution.value.set(this.width, this.height);
   }
 
@@ -258,6 +324,7 @@ export class RenderPipeline {
     camera: THREE.PerspectiveCamera,
     elapsed: number,
     outputTarget: THREE.WebGLRenderTarget | null = null,
+    options: { updateReflection?: boolean } = {},
   ) {
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
@@ -269,6 +336,12 @@ export class RenderPipeline {
     this.renderer.getViewport(this.savedViewport);
     this.renderer.getScissor(this.savedScissor);
 
+    let passCount = 0;
+    let totalCalls = 0;
+    let totalTriangles = 0;
+    const prevAutoReset = this.renderer.info.autoReset;
+    this.renderer.info.autoReset = false;
+    this.renderer.info.reset();
     try {
       this.renderer.setScissorTest(false);
       this.renderer.autoClear = true;
@@ -276,37 +349,38 @@ export class RenderPipeline {
       const foregroundVisibility = this.cleanForeground.map(object => object.visible);
       this.cleanForeground.forEach(object => { object.visible = false; });
 
-      this.updateMirrorCamera(camera);
-      const visibility = this.reflectionExclusions.map(object => object.visible);
-      this.reflectionExclusions.forEach(object => { object.visible = false; });
+      const shouldUpdateReflection = !this.hasReflectionTexture || options.updateReflection !== false;
+      if (shouldUpdateReflection) {
+        this.updateMirrorCamera(camera);
+        const visibility = this.reflectionExclusions.map(object => object.visible);
+        this.reflectionExclusions.forEach(object => { object.visible = false; });
 
-      this.renderer.setRenderTarget(this.reflectionRaw);
-      this.renderer.clear();
-      this.renderer.render(scene, this.mirrorCamera);
-      this.blur(
-        this.reflectionRaw.texture,
-        this.reflectionBlurA,
-        this.reflectionBlurB,
-        this.reflectionWidth,
-        this.reflectionHeight,
-        this.mobile ? 1.8 : 2.2,
-      );
-      this.reflectionMaterial.setReflection(this.reflectionBlurB.texture);
-
-      const originalOverride = scene.overrideMaterial;
-      scene.overrideMaterial = this.normalMaterial;
-      this.renderer.setRenderTarget(this.normalTarget);
-      this.renderer.clear();
-      this.renderer.render(scene, camera);
-      scene.overrideMaterial = originalOverride;
-      this.reflectionExclusions.forEach((object, index) => { object.visible = visibility[index]; });
+        this.renderer.setRenderTarget(this.reflectionRaw);
+        this.renderer.clear();
+        this.renderer.render(scene, this.mirrorCamera);
+        passCount += 1;
+        this.blur(
+          this.reflectionRaw.texture,
+          this.reflectionBlurA,
+          this.reflectionBlurB,
+          this.reflectionWidth,
+          this.reflectionHeight,
+          this.mobile ? 1.8 : 2.2,
+        );
+        passCount += 2;
+        this.reflectionMaterial.setReflection(this.reflectionBlurB.texture);
+        this.hasReflectionTexture = true;
+        this.reflectionExclusions.forEach((object, index) => { object.visible = visibility[index]; });
+      }
 
       this.renderer.setRenderTarget(this.sceneTarget);
       this.renderer.clear();
       this.renderer.render(scene, camera);
+      passCount += 1;
 
       this.bloomMaterial.uniforms.uInput.value = this.sceneTarget.texture;
       this.renderPass(this.bloomMaterial, this.bloomRaw);
+      passCount += 1;
       this.blur(
         this.bloomRaw.texture,
         this.bloomBlurA,
@@ -315,37 +389,81 @@ export class RenderPipeline {
         this.bloomHeight,
         this.mobile ? 2.6 : 3.8,
       );
-
-      this.compositeMaterial.uniforms.uScene.value = this.sceneTarget.texture;
-      this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
-      this.compositeMaterial.uniforms.uTime.value = elapsed;
-      this.renderPass(this.compositeMaterial, outputTarget);
+      passCount += 2;
 
       this.cleanForeground.forEach((object, index) => {
         object.visible = foregroundVisibility[index];
       });
-
       const visibleForeground = this.cleanForeground.filter(object => object.visible);
-      if (visibleForeground.length > 0) {
+
+      this.compositeMaterial.uniforms.uScene.value = this.sceneTarget.texture;
+      this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
+      this.compositeMaterial.uniforms.uTime.value = elapsed;
+
+      if (visibleForeground.length > 0 && outputTarget !== null) {
+        // Off-screen target: write room composite to temp, encode clean foreground
+        // with identical ACESFilmic + sRGB output so preview & destination never pop.
+        this.ensureForegroundMergeTargets();
+        this.renderPass(this.compositeMaterial, this.compositeTempTarget);
+        passCount += 1;
+
         const childVisibility = scene.children.map(child => child.visible);
         const background = scene.background;
         scene.background = null;
+        this.renderer.setClearColor(0x000000, 0);
+        this.renderer.setRenderTarget(this.foregroundTarget);
+        this.renderer.clear(true, true, false);
         this.renderer.autoClear = false;
-        this.renderer.toneMappingExposure = 1;
-        this.renderer.setRenderTarget(outputTarget);
-        this.renderer.clearDepth();
         visibleForeground.forEach(foreground => {
           scene.children.forEach(child => {
             child.visible = child === foreground;
           });
           this.renderer.render(scene, camera);
+          passCount += 1;
         });
         scene.background = background;
         scene.children.forEach((child, index) => {
           child.visible = childVisibility[index];
         });
+
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1;
+        this.foregroundMergeMaterial.uniforms.uBase.value = this.compositeTempTarget!.texture;
+        this.foregroundMergeMaterial.uniforms.uForeground.value = this.foregroundTarget!.texture;
+        this.renderPass(this.foregroundMergeMaterial, outputTarget);
+        passCount += 1;
+      } else {
+        this.renderPass(this.compositeMaterial, outputTarget);
+        passCount += 1;
+
+        if (visibleForeground.length > 0) {
+          const childVisibility = scene.children.map(child => child.visible);
+          const background = scene.background;
+          scene.background = null;
+          this.renderer.autoClear = false;
+          this.renderer.toneMappingExposure = 1;
+          this.renderer.setRenderTarget(outputTarget);
+          this.renderer.clearDepth();
+          visibleForeground.forEach(foreground => {
+            scene.children.forEach(child => {
+              child.visible = child === foreground;
+            });
+            this.renderer.render(scene, camera);
+            passCount += 1;
+          });
+          scene.background = background;
+          scene.children.forEach((child, index) => {
+            child.visible = childVisibility[index];
+          });
+        }
       }
+      this.lastPassCount = passCount;
+      totalCalls = this.renderer.info.render.calls;
+      totalTriangles = this.renderer.info.render.triangles;
+      this.lastDrawCalls = totalCalls;
+      this.lastTriangles = totalTriangles;
     } finally {
+      this.renderer.info.autoReset = prevAutoReset;
       this.renderer.toneMapping = previousToneMapping;
       this.renderer.toneMappingExposure = previousExposure;
       this.renderer.autoClear = previousAutoClear;
@@ -362,18 +480,19 @@ export class RenderPipeline {
     this.untrackCallbacks.length = 0;
     this.reflectionMaterial.uniforms.uReflection.value = null;
     this.sceneTarget.dispose();
-    this.normalTarget.dispose();
     this.reflectionRaw.dispose();
     this.reflectionBlurA.dispose();
     this.reflectionBlurB.dispose();
     this.bloomRaw.dispose();
     this.bloomBlurA.dispose();
     this.bloomBlurB.dispose();
+    this.compositeTempTarget?.dispose();
+    this.foregroundTarget?.dispose();
     this.passQuad.geometry.dispose();
     this.blurMaterial.dispose();
     this.bloomMaterial.dispose();
     this.compositeMaterial.dispose();
-    this.normalMaterial.dispose();
+    this.foregroundMergeMaterial.dispose();
     this.passScene.clear();
   }
 }

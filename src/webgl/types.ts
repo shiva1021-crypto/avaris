@@ -34,6 +34,8 @@ export interface StudioWebGLController {
   readonly frameIndex: number;
   registerScene(scene: StudioWebGLSceneRegistration): () => void;
   activateScene(id: StudioWebGLSceneId | null): void;
+  beginHandover(targetId: StudioWebGLSceneId): void;
+  resetFrameClock(): void;
   renderImmediate(id?: StudioWebGLSceneId): void;
   requestResize(id?: StudioWebGLSceneId): void;
   getSharedRoomEnvironment(): THREE.WebGLRenderTarget;

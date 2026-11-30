@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { StudioRoomId } from '../digitalScene/config';
+import { RenderPipeline } from '../digitalExperience/core/RenderPipeline';
+import { digitalSceneConfig, type StudioRoomId } from '../digitalScene/config';
 import { applyPortalPreviewCamera } from '../studioWorld/StudioWorldCamera';
 import type { StudioWorld } from '../studioWorld/types';
 import type { StudioWebGLController } from '../webgl/types';
@@ -35,19 +36,32 @@ export async function createLiveStudioPortal(
   signal: AbortSignal,
 ): Promise<LiveStudioPortal> {
   const renderer = webgl.renderer;
-  const size = mobile ? 448 : 512;
+  const size = mobile ? 384 : 512;
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
     format: THREE.RGBAFormat,
-    type: THREE.HalfFloatType,
+    type: THREE.UnsignedByteType,
     depthBuffer: true,
     stencilBuffer: false,
   });
   portalTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
   const untrackTarget = webgl.trackRenderTarget(portalTarget);
 
-  const portalCamera = new THREE.PerspectiveCamera(mobile ? 54 : 50, 1, 0.05, 70);
+  const portalPipeline = new RenderPipeline(renderer, {
+    mobile: true,
+    floorY: digitalSceneConfig.floor.y,
+    reflectionMaterial: studioWorld.room.floorMaterial,
+    reflectionExclusions: studioWorld.room.reflectionExclusions,
+    trackRenderTarget: target => webgl.trackRenderTarget(target),
+  });
+  studioWorld.getCleanForegroundRoots().forEach(root => portalPipeline.addCleanForeground(root));
+  const unsubscribeForeground = studioWorld.onForegroundLoaded(root => {
+    portalPipeline.addCleanForeground(root);
+  });
+  portalPipeline.resize(size, size, 1);
+
+  const portalCamera = new THREE.PerspectiveCamera(mobile ? 50 : 44, 1, 0.05, 70);
   const lookAtTarget = new THREE.Vector3();
 
   let disposed = false;
@@ -61,6 +75,8 @@ export async function createLiveStudioPortal(
   await studioWorld.ensureRoomReady('marketing');
 
   if (disposed || signal.aborted) {
+    unsubscribeForeground();
+    portalPipeline.dispose();
     untrackTarget();
     portalTarget.dispose();
     return {
@@ -77,6 +93,7 @@ export async function createLiveStudioPortal(
 
   studioWorld.prepareRender('portal', activeRoomId);
   applyPortalPreviewCamera(portalCamera, activeRoomId, webgl.elapsed, pointerX, pointerY, mobile, lookAtTarget);
+  // Pre-warm portal shader variants once at startup; destination shaders warm asynchronously with StudioWorld.
   await renderer.compileAsync(studioWorld.scene, portalCamera);
 
   return {
@@ -142,22 +159,16 @@ export async function createLiveStudioPortal(
         );
       }
 
-      const previousTarget = renderer.getRenderTarget();
-      const previousAutoClear = renderer.autoClear;
-      const previousScissorTest = renderer.getScissorTest();
-      renderer.setScissorTest(false);
-      renderer.autoClear = true;
-      renderer.setRenderTarget(portalTarget);
-      renderer.clear(true, true, false);
-      renderer.render(studioWorld.scene, portalCamera);
+      // Render through the same RenderPipeline used on destination routes so lighting,
+      // reflections, bloom, tone curve, and isolated hero models match 1-to-1.
+      portalPipeline.render(studioWorld.scene, portalCamera, elapsed, portalTarget);
       studioWorld.recordPortalRender();
-      renderer.setRenderTarget(previousTarget);
-      renderer.autoClear = previousAutoClear;
-      renderer.setScissorTest(previousScissorTest);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      unsubscribeForeground();
+      portalPipeline.dispose();
       untrackTarget();
       portalTarget.dispose();
     },

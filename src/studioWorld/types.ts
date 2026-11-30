@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { RenderPipeline } from '../digitalExperience/core/RenderPipeline';
 import type { DigitalMarketingRoomHandle } from '../digitalExperience/rooms/DigitalMarketingRoom';
 import type { StudioRoomId } from '../digitalScene/config';
 import type { AboutChairHandle } from '../digitalScene/aboutChair';
@@ -47,6 +48,8 @@ export interface StudioWorld {
   step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean): void;
   refreshRenderState(elapsed: number): void;
   prepareRender(mode: StudioWorldRenderMode, roomId?: StudioRoomId, reflectionStrength?: number): void;
+  acquirePipeline(): RenderPipeline;
+  warmShadersForCamera(camera: THREE.PerspectiveCamera): Promise<void>;
   getCleanForegroundRoots(): THREE.Object3D[];
   onForegroundLoaded(listener: (root: THREE.Object3D) => void): () => void;
   recordPortalRender(): void;

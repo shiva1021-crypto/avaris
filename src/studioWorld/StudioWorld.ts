@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RenderPipeline } from '../digitalExperience/core/RenderPipeline';
 import { createDigitalMarketingRoom } from '../digitalExperience/rooms/DigitalMarketingRoom';
 import { loadAboutChair, type AboutChairHandle } from '../digitalScene/aboutChair';
 import { loadBrandFilmsSet, type BrandFilmsHandle } from '../digitalScene/brandFilms';
@@ -61,10 +62,14 @@ export function createStudioWorld(
   let destinationRenderCount = 0;
   let currentMode: StudioWorldRenderMode = 'portal';
   let currentRoomId: StudioRoomId = 'marketing';
+  let sharedPipeline: RenderPipeline | null = null;
+  const compiledWarmSignatures = new Set<string>();
+  const inFlightWarmPromises = new Map<string, Promise<void>>();
 
   const foregroundListeners = new Set<(root: THREE.Object3D) => void>();
 
   function notifyForegroundLoaded(root: THREE.Object3D) {
+    sharedPipeline?.addCleanForeground(root);
     foregroundListeners.forEach(listener => listener(root));
   }
 
@@ -228,16 +233,76 @@ export function createStudioWorld(
     }
   }
 
+  function acquirePipeline(): RenderPipeline {
+    if (!sharedPipeline) {
+      sharedPipeline = new RenderPipeline(webgl.renderer, {
+        mobile,
+        floorY: digitalSceneConfig.floor.y,
+        reflectionMaterial: room.floorMaterial,
+        reflectionExclusions: room.reflectionExclusions,
+        trackRenderTarget: target => webgl.trackRenderTarget(target),
+      });
+      getCleanForegroundRoots().forEach(root => sharedPipeline?.addCleanForeground(root));
+    }
+    return sharedPipeline;
+  }
+
+  async function warmShadersForCamera(camera: THREE.PerspectiveCamera): Promise<void> {
+    if (disposed) return;
+    const loadedKey = getLoadedRooms().join(',');
+    if (compiledWarmSignatures.has(loadedKey)) return;
+    const existing = inFlightWarmPromises.get(loadedKey);
+    if (existing) {
+      await existing;
+      return;
+    }
+
+    const task = (async () => {
+      const prevMode = currentMode;
+      const prevRoom = currentRoomId;
+      const pipeline = acquirePipeline();
+      prepareRender('destination', currentRoomId);
+      await pipeline.warmUp(scene, camera, getCleanForegroundRoots().length > 0);
+      compiledWarmSignatures.add(loadedKey);
+      prepareRender(prevMode, prevRoom);
+    })();
+    inFlightWarmPromises.set(loadedKey, task);
+    try {
+      await task;
+    } finally {
+      if (inFlightWarmPromises.get(loadedKey) === task) {
+        inFlightWarmPromises.delete(loadedKey);
+      }
+    }
+  }
+
   function scheduleWarmup() {
     if (disposed || warmupScheduled) return;
     warmupScheduled = true;
-    void ensureGlobe();
-    weddingsTimer = window.setTimeout(() => {
-      if (!disposed) void ensureWeddingsEvents();
-    }, 2200);
+    void ensureGlobe().then(() => {
+      if (disposed) return;
+      const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
+      void warmShadersForCamera(warmCam);
+    });
+    // Prioritize Shop & Brand Films immediately (cycle #2) before Weddings & Events (#3).
     brandFilmsTimer = window.setTimeout(() => {
-      if (!disposed) void ensureBrandFilms();
-    }, 5800);
+      if (!disposed) {
+        void ensureBrandFilms().then(() => {
+          if (disposed) return;
+          const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
+          void warmShadersForCamera(warmCam);
+        });
+      }
+    }, 150);
+    weddingsTimer = window.setTimeout(() => {
+      if (!disposed) {
+        void ensureWeddingsEvents().then(() => {
+          if (disposed) return;
+          const warmCam = new THREE.PerspectiveCamera(42, 16 / 9, 0.05, 70);
+          void warmShadersForCamera(warmCam);
+        });
+      }
+    }, 550);
   }
 
   function step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean) {
@@ -284,8 +349,8 @@ export function createStudioWorld(
       if (brandFilms) brandFilms.root.visible = roomId === 'brand-films';
       if (aboutChair) aboutChair.root.visible = roomId === 'about';
       room.setPointerTarget(0);
-      room.floorMaterial.uniforms.uReflectionStrength.value = 0;
-      room.floorMaterial.uniforms.uReflection.value = null;
+      room.floorMaterial.uniforms.uReflectionStrength.value =
+        reflectionStrength ?? baseFloorReflectionStrength * 0.72;
       return;
     }
 
@@ -350,6 +415,8 @@ export function createStudioWorld(
     if (brandFilmsTimer !== undefined) window.clearTimeout(brandFilmsTimer);
     unregisterRestore();
     foregroundListeners.clear();
+    sharedPipeline?.dispose();
+    sharedPipeline = null;
     aboutChair?.dispose();
     brandFilms?.dispose();
     weddingsEvents?.dispose();
@@ -381,6 +448,8 @@ export function createStudioWorld(
     step,
     refreshRenderState,
     prepareRender,
+    acquirePipeline,
+    warmShadersForCamera,
     getCleanForegroundRoots,
     onForegroundLoaded,
     recordPortalRender: () => { portalRenderCount += 1; },
