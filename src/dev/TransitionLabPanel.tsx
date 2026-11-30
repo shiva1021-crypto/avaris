@@ -35,6 +35,9 @@ const PRESET_LIST: Array<{ id: OpticalPresetId; label: string }> = [
   { id: 'anamorphic-cinema', label: 'Anamorphic Cinema' },
   { id: 'liquid-singularity', label: 'Liquid Singularity' },
   { id: 'full-frame-optical-warp', label: 'Full-Frame Warp' },
+  { id: 'mybi-liquid-singularity', label: 'MYBI Liquid Singularity' },
+  { id: 'mybi-spatial-collapse', label: 'MYBI Spatial Collapse' },
+  { id: 'mybi-cinematic-optics', label: 'MYBI Cinematic Optics' },
 ];
 
 const EASING_OPTIONS: OpticalEasingName[] = [
@@ -399,10 +402,10 @@ export default function TransitionLabPanel({
   const env = diag?.opticalEnvelope;
 
   return (
-    <aside className="transition-lab-panel" aria-label="MYBI Phase 4B Optical Shader Laboratory">
+    <aside className="transition-lab-panel" aria-label="MYBI Phase 5 Signature Transition Laboratory">
       <div className="transition-lab-header">
         <div className="transition-lab-title-group">
-          <h2 className="transition-lab-title">Optical Shader Lab · 4B</h2>
+          <h2 className="transition-lab-title">Signature Transition Lab · Phase 5</h2>
           <span className="transition-lab-subtitle">
             {diag?.state ?? 'IDLE'} · {config.presetId} · {config.scope}
           </span>

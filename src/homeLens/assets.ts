@@ -3,14 +3,12 @@ import { digitalSceneConfig } from '../digitalScene/config';
 
 export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Optimized.glb';
 
-export const HOME_LENS_PREVIEW_SOURCES = {
-  'business-marketing': '/assets/digital-marketing/reference/digital-marketing-final-visual-v1.webp',
-  'shop-brand-films': '/assets/digital-marketing/brand-films/screen-coastal-drive.webp',
-  'weddings-events': '/assets/digital-marketing/work/wedding-film.webp',
-  'our-work': '/assets/digital-marketing/work/product-film.webp',
-} as const;
+export type PreviewId =
+  | 'business-marketing'
+  | 'shop-brand-films'
+  | 'weddings-events'
+  | 'our-work';
 
-export type PreviewId = keyof typeof HOME_LENS_PREVIEW_SOURCES;
 export type HomeLensLoadStage = 'fetching' | 'parsing' | 'compiling' | 'ready' | 'error';
 
 export interface HomeLensProgressState {
@@ -21,13 +19,12 @@ export interface HomeLensProgressState {
 
 export interface PreloadedHomeLensAssets {
   modelBuffer: ArrayBuffer;
-  previewBlobs: Record<PreviewId, Blob>;
   fromCache: boolean;
 }
 
-const CACHE_NAME = 'mybi-home-lens-assets-v3';
+const CACHE_NAME = 'mybi-home-lens-assets-v4';
 
-// Stage 1 assets: homepage boot depends ONLY on the cinema lens GLB and lightweight WebP fallbacks.
+// Stage 1 assets: homepage boot depends ONLY on the cinema lens GLB.
 const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [];
 
 // Stage 2 background warm-up (all destination assets warmed incrementally after homepage renders).
@@ -44,17 +41,6 @@ const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
   [HOME_LENS_MODEL_URL]: 6_060_000,
-  [HOME_LENS_PREVIEW_SOURCES['business-marketing']]: 117_000,
-  [HOME_LENS_PREVIEW_SOURCES['shop-brand-films']]: 113_000,
-  [HOME_LENS_PREVIEW_SOURCES['weddings-events']]: 58_000,
-  [HOME_LENS_PREVIEW_SOURCES['our-work']]: 112_000,
-};
-
-const PREVIEW_MIME_TYPES: Record<PreviewId, string> = {
-  'business-marketing': 'image/webp',
-  'shop-brand-films': 'image/webp',
-  'weddings-events': 'image/webp',
-  'our-work': 'image/webp',
 };
 
 const memoryBufferCache = new Map<string, ArrayBuffer>();
@@ -237,8 +223,7 @@ export function warmBackgroundStudioAssets() {
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
   if (inFlightPreload) return inFlightPreload;
 
-  const previewEntries = Object.entries(HOME_LENS_PREVIEW_SOURCES) as Array<[PreviewId, string]>;
-  const homeUrls = [HOME_LENS_MODEL_URL, ...previewEntries.map(([, url]) => url)];
+  const homeUrls = [HOME_LENS_MODEL_URL];
   const perFileProgress = new Map<string, { loaded: number; total: number }>([
     ...homeUrls.map(url => [url, { loaded: 0, total: ASSET_ESTIMATED_BYTES[url] ?? 100_000 }] as const),
     ...STAGE1_STUDIO_URLS.map(item => [item.url, { loaded: 0, total: item.estimatedBytes }] as const),
@@ -307,16 +292,8 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
       const resultMap = new Map(homeResults);
       const modelResult = resultMap.get(HOME_LENS_MODEL_URL)!;
 
-      const previewBlobs = Object.fromEntries(
-        previewEntries.map(([id, url]) => {
-          const entry = resultMap.get(url)!;
-          return [id, new Blob([entry.buffer], { type: PREVIEW_MIME_TYPES[id] })];
-        }),
-      ) as Record<PreviewId, Blob>;
-
       return {
         modelBuffer: modelResult.buffer,
-        previewBlobs,
         fromCache: cachedHits === totalFiles,
       };
     } catch (error) {
@@ -327,17 +304,4 @@ export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
   })();
 
   return inFlightPreload;
-}
-
-export async function decodeBlobToImage(blob: Blob): Promise<HTMLImageElement> {
-  const objectUrl = URL.createObjectURL(blob);
-  const image = new Image();
-  image.decoding = 'async';
-  image.src = objectUrl;
-  try {
-    await image.decode();
-    return image;
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
 }

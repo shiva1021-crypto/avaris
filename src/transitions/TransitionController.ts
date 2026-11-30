@@ -143,6 +143,7 @@ export class TransitionController {
 
   private readonly phase4Hooks = new Set<Phase4CompositeHook>();
   private replayCallback: (() => void) | null = null;
+  private fullFramePrewarmHandler: ((width: number, height: number) => void) | null = null;
 
   constructor(webgl: StudioWebGLController, studioWorld: StudioWorld, mobile: boolean) {
     this.webgl = webgl;
@@ -152,6 +153,29 @@ export class TransitionController {
     this.registerPhase4Hook(params => {
       this.opticalRuntime.evaluate(params as Phase4ExtendedHookParams);
     });
+  }
+
+  setFullFramePrewarmHandler(handler: ((width: number, height: number) => void) | null) {
+    this.fullFramePrewarmHandler = handler;
+    this.prewarmFullFrameIfSelected();
+  }
+
+  private prewarmFullFrameIfSelected() {
+    if (!this.fullFramePrewarmHandler) return;
+    const cfg = this.opticalRuntime.getConfig();
+    const anyEnabled =
+      cfg.masterIntensity > 0 &&
+      cfg.quality !== 'bypass' &&
+      (cfg.liquidGlass.enabled ||
+        cfg.spatialCompression.enabled ||
+        cfg.gravitationalWave.enabled ||
+        cfg.prismaticDispersion.enabled ||
+        cfg.anamorphicWarp.enabled);
+    if (!anyEnabled || cfg.scope !== 'full-frame') return;
+    this.fullFramePrewarmHandler(
+      Math.max(1, this.drawingBufferWidth),
+      Math.max(1, this.drawingBufferHeight),
+    );
   }
 
   getPhase(): TransitionPhase {
@@ -227,6 +251,7 @@ export class TransitionController {
     if (this.state === 'IDLE' || this.state === 'DESTINATION') {
       this.opticalRuntime.clearPipeline(this.pipeline ?? this.claimedPipelineRef);
     }
+    this.prewarmFullFrameIfSelected();
     this.renderLabImmediateIfActive();
   }
 
@@ -235,6 +260,7 @@ export class TransitionController {
     if (this.state === 'IDLE' || this.state === 'DESTINATION') {
       this.opticalRuntime.clearPipeline(this.pipeline ?? this.claimedPipelineRef);
     }
+    this.prewarmFullFrameIfSelected();
     this.renderLabImmediateIfActive();
   }
 
@@ -477,6 +503,7 @@ export class TransitionController {
       }
 
       perfMark('mybi:approach-start');
+      this.prewarmFullFrameIfSelected();
       request.onApproachStart?.();
       this.state = 'APPROACH';
     } catch (error) {
@@ -653,11 +680,8 @@ export class TransitionController {
     );
 
     // Render single authoritative destination texture continuously throughout APPROACH
-    // so zero dual-texture projection ghosting can ever occur.
+    // with constant destination reflection, bloom and vignette (zero brightness ramps).
     if (this.pipeline && this.destinationTarget && this.lockedRoomId) {
-      const reflectionStrength = THREE.MathUtils.lerp(0.55, 0.72, smoothstep(0.0, 0.72, u));
-      const bloomScale = THREE.MathUtils.lerp(0.65, 1.0, smoothstep(0.1, 0.75, u));
-      const vignetteScale = THREE.MathUtils.lerp(0.5, 1.0, smoothstep(0.1, 0.75, u));
       const updateReflection = this.scrubProgress !== null || u >= 0.72 || (this.approachFrameCount % 2 === 0);
       this.approachFrameCount += 1;
 
@@ -675,8 +699,8 @@ export class TransitionController {
       }
       this.pipeline.setTransitionScale(this.adaptiveTransitionScale);
 
-      this.studioWorld.prepareRender('destination', this.lockedRoomId, reflectionStrength);
-      this.pipeline.setEffectScales({ bloomScale, vignetteScale });
+      this.studioWorld.prepareRender('destination', this.lockedRoomId);
+      this.pipeline.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
       this.pipeline.render(
         this.studioWorld.scene,
         this.transitionCamera,

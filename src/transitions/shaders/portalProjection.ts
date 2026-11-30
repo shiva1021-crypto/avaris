@@ -55,8 +55,7 @@ export const portalProjectionFragmentShader = /* glsl */ `
 
     // Single authoritative texture sample: zero dual-texture crossfade / zero ghosting.
     vec3 sampled = texture2D(previewMap, sampleUv).rgb;
-    float dist = length(vUv - 0.5) * 2.0;
-    float edgeShade = mix(1.0, 0.72 + 0.28 * (1.0 - pow(clamp(dist, 0.0, 1.0), 2.4)), curvature);
+    float edgeShade = 1.0;
 
     if (uNeedsEncode > 0.5) {
       gl_FragColor = vec4(sampled * exposure * edgeShade, 1.0);

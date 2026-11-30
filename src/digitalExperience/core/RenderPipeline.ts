@@ -42,6 +42,7 @@ const foregroundMergeFragmentShader = `
   uniform sampler2D uBase;
   uniform sampler2D uForeground;
   uniform vec2 uOpticalResolution;
+  uniform float uForceSrgbEncode;
   ${opticalDistortionUniformDeclarations}
   ${opticalDistortionGlsl}
   varying vec2 vUv;
@@ -77,7 +78,9 @@ const foregroundMergeFragmentShader = `
     gl_FragColor = vec4(fgLinear, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
-    vec3 fgEncoded = gl_FragColor.rgb;
+    vec3 fgEncoded = uForceSrgbEncode > 0.5
+      ? sRGBTransferOETF(gl_FragColor).rgb
+      : gl_FragColor.rgb;
     gl_FragColor = vec4(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), 1.0);
   }
 `;
@@ -161,6 +164,7 @@ export class RenderPipeline {
       uBase: { value: null },
       uForeground: { value: null },
       uOpticalResolution: { value: new THREE.Vector2(1, 1) },
+      uForceSrgbEncode: { value: 0 },
       ...createOpticalUniforms(),
     },
     vertexShader: fullscreenVertexShader,
@@ -412,6 +416,8 @@ export class RenderPipeline {
     const previousScissorTest = this.renderer.getScissorTest();
     const previousToneMapping = this.renderer.toneMapping;
     const previousExposure = this.renderer.toneMappingExposure;
+    const previousShadowEnabled = this.renderer.shadowMap.enabled;
+    const previousShadowType = this.renderer.shadowMap.type;
     this.renderer.getClearColor(this.savedClearColor);
     const previousClearAlpha = this.renderer.getClearAlpha();
     this.renderer.getViewport(this.savedViewport);
@@ -426,6 +432,10 @@ export class RenderPipeline {
     try {
       this.renderer.setScissorTest(false);
       this.renderer.autoClear = true;
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1;
 
       const foregroundVisibility = this.cleanForeground.map(object => object.visible);
       this.cleanForeground.forEach(object => { object.visible = false; });
@@ -512,6 +522,9 @@ export class RenderPipeline {
         this.renderer.toneMappingExposure = 1;
         this.foregroundMergeMaterial.uniforms.uBase.value = this.compositeTempTarget!.texture;
         this.foregroundMergeMaterial.uniforms.uForeground.value = this.foregroundTarget!.texture;
+        // Off-screen render targets disable Three.js sRGBTransferOETF in <colorspace_fragment>;
+        // force sRGB transfer so portal/approach foreground luminance matches screen output 1:1.
+        this.foregroundMergeMaterial.uniforms.uForceSrgbEncode.value = outputTarget !== null ? 1 : 0;
         this.renderPass(this.foregroundMergeMaterial, outputTarget);
         passCount += 1;
       } else {
@@ -524,6 +537,7 @@ export class RenderPipeline {
           const background = scene.background;
           scene.background = null;
           this.renderer.autoClear = false;
+          this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
           this.renderer.toneMappingExposure = 1;
           this.renderer.setRenderTarget(outputTarget);
           this.renderer.clearDepth();
@@ -547,6 +561,8 @@ export class RenderPipeline {
       this.lastTriangles = totalTriangles;
     } finally {
       this.renderer.info.autoReset = prevAutoReset;
+      this.renderer.shadowMap.enabled = previousShadowEnabled;
+      this.renderer.shadowMap.type = previousShadowType;
       this.renderer.toneMapping = previousToneMapping;
       this.renderer.toneMappingExposure = previousExposure;
       this.renderer.autoClear = previousAutoClear;

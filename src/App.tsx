@@ -65,10 +65,12 @@ function handleInternalLink(event: MouseEvent<HTMLAnchorElement>, href: string, 
 function StudioApp({
   pathname,
   navigate,
+  spaNavigated = false,
   onPrepareRouteTransition,
 }: {
   pathname: string;
   navigate: Navigate;
+  spaNavigated?: boolean;
   onPrepareRouteTransition?: (path: string) => Promise<void>;
 }) {
   const currentPage = pages.find(page => page.path === pathname);
@@ -84,8 +86,8 @@ function StudioApp({
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
-  const [intro, setIntro] = useState(() => !isServicesPage && shouldPlayIntro());
-  const [deferLensReveal] = useState(() => !isServicesPage && shouldPlayIntro());
+  const [intro, setIntro] = useState(() => !isServicesPage && shouldPlayIntro(spaNavigated));
+  const [deferLensReveal] = useState(() => !isServicesPage && shouldPlayIntro(spaNavigated));
   const [introRevealing, setIntroRevealing] = useState(false);
   const finishIntro = useRef(() => setIntro(false)).current;
   const startLensReveal = useRef(() => setIntroRevealing(true)).current;
@@ -263,6 +265,7 @@ function AppRouter() {
       <StudioApp
         pathname={pathname}
         navigate={navigate}
+        spaNavigated={spaNavigated}
         onPrepareRouteTransition={prepareRouteTransition}
       />
       {labOverlay}

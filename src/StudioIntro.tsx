@@ -10,6 +10,12 @@ const RING_RADIUS = 88;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const ACCENT_CIRCUMFERENCE = 2 * Math.PI * 72;
 
+let introPlayedThisDocumentLoad = false;
+
+export function markIntroHandledForSession() {
+  introPlayedThisDocumentLoad = true;
+}
+
 const STAGE_LABELS: Record<HomeLensLoadStage, string> = {
   fetching: 'LOADING OPTICS',
   parsing: 'ASSEMBLING APERTURE',
@@ -18,7 +24,8 @@ const STAGE_LABELS: Record<HomeLensLoadStage, string> = {
   error: 'LOAD INTERRUPTED',
 };
 
-export function shouldPlayIntro() {
+export function shouldPlayIntro(isSpaNavigation = false) {
+  if (isSpaNavigation || introPlayedThisDocumentLoad) return false;
   const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
   if (navigation?.type === 'reload') return true;
   try { return !sessionStorage.getItem(seenKey); }
@@ -80,6 +87,7 @@ export default function StudioIntro({
     const triggerBreak = () => {
       if (breakingRef.current) return;
       breakingRef.current = true;
+      introPlayedThisDocumentLoad = true;
       setPhase('break');
       onRevealStartRef.current?.();
       try { sessionStorage.setItem(seenKey, '1'); } catch { /* Playback works without storage. */ }

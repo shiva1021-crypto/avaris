@@ -538,7 +538,7 @@ export function createStudioWorld(
       if (aboutChair) aboutChair.root.visible = roomId === 'about';
       room.setPointerTarget(0);
       room.floorMaterial.uniforms.uReflectionStrength.value =
-        reflectionStrength ?? baseFloorReflectionStrength * 0.72;
+        reflectionStrength ?? baseFloorReflectionStrength;
       return;
     }
 

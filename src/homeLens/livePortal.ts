@@ -49,7 +49,7 @@ export async function createLiveStudioPortal(
   const untrackTarget = webgl.trackRenderTarget(portalTarget);
 
   const portalPipeline = new RenderPipeline(renderer, {
-    mobile: true,
+    mobile,
     floorY: digitalSceneConfig.floor.y,
     reflectionMaterial: studioWorld.room.floorMaterial,
     reflectionExclusions: studioWorld.room.reflectionExclusions,

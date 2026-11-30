@@ -2,8 +2,6 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { StudioWebGLController } from '../webgl/types';
 import {
-  decodeBlobToImage,
-  HOME_LENS_PREVIEW_SOURCES,
   preloadHomeLensAssets,
   reportHomeLensStage,
   warmBackgroundStudioAssets,
@@ -138,9 +136,8 @@ export async function mountHomeLensScene(
   camera.lookAt(heroCamLook);
 
   const loader = new GLTFLoader();
-  const previewIds = Object.keys(HOME_LENS_PREVIEW_SOURCES) as PreviewId[];
   perfMark('mybi:lens-fetch-start');
-  const { modelBuffer, previewBlobs } = await preloadHomeLensAssets();
+  const { modelBuffer } = await preloadHomeLensAssets();
   perfMark('mybi:lens-fetch-end');
   perfMeasure('mybi:lens-fetch', 'mybi:lens-fetch-start', 'mybi:lens-fetch-end');
   if (signal.aborted) {
@@ -149,29 +146,18 @@ export async function mountHomeLensScene(
 
   reportHomeLensStage('parsing', 0.84);
   perfMark('mybi:lens-parse-start');
-  const [gltf, ...decodedImages] = await Promise.all([
-    loader.parseAsync(modelBuffer, '/assets/models/'),
-    ...previewIds.map(id => decodeBlobToImage(previewBlobs[id])),
-  ]);
+  const gltf = await loader.parseAsync(modelBuffer, '/assets/models/');
   perfMark('mybi:lens-parse-end');
   perfMeasure('mybi:lens-parse', 'mybi:lens-parse-start', 'mybi:lens-parse-end');
-  const previewTextures = Object.fromEntries(
-    previewIds.map((id, index) => {
-      const texture = new THREE.Texture(decodedImages[index]);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.wrapS = THREE.ClampToEdgeWrapping;
-      texture.wrapT = THREE.ClampToEdgeWrapping;
-      texture.minFilter = THREE.LinearMipmapLinearFilter;
-      texture.magFilter = THREE.LinearFilter;
-      texture.generateMipmaps = true;
-      texture.anisotropy = maxAnisotropy;
-      texture.needsUpdate = true;
-      return [id, texture];
-    }),
-  ) as Record<PreviewId, THREE.Texture>;
+
+  // Obsidian 1x1 placeholder texture used only while iris is closed; never displayed visually.
+  const emptyPortalTexture = new THREE.DataTexture(new Uint8Array([3, 4, 7, 255]), 1, 1, THREE.RGBAFormat);
+  emptyPortalTexture.colorSpace = THREE.LinearSRGBColorSpace;
+  emptyPortalTexture.needsUpdate = true;
+
   if (signal.aborted) {
     disposeModel(gltf.scene);
-    Object.values(previewTextures).forEach(texture => texture.dispose());
+    emptyPortalTexture.dispose();
     throw abortError();
   }
 
@@ -217,7 +203,7 @@ export async function mountHomeLensScene(
   const closeClip = normalizedClips.get('Lens_Close');
   if (!openClip || !closeClip) {
     disposeModel(model);
-    Object.values(previewTextures).forEach(texture => texture.dispose());
+    emptyPortalTexture.dispose();
     throw new Error('The animated lens requires Lens_Open and Lens_Close clips.');
   }
 
@@ -272,7 +258,7 @@ export async function mountHomeLensScene(
   const previewGeometry = new THREE.SphereGeometry(opticalRadius, 64, 32, 0, Math.PI * 2, 0, Math.PI * 0.5);
   previewGeometry.rotateX(Math.PI * 0.5);
   const previewMaterial = createPortalProjectionMaterial(
-    previewTextures['business-marketing'],
+    emptyPortalTexture,
     opticalRadius,
   );
   const previewDisc = new THREE.Mesh(previewGeometry, previewMaterial);
@@ -364,6 +350,7 @@ export async function mountHomeLensScene(
     }
   }
   let irisCyclePhase = 0;
+  let cycleStartElapsed: number | null = null;
   let activeCycleSlot = 0;
   let lastCycleBucket = 0;
   let holdingReadyPreview = false;
@@ -409,14 +396,27 @@ export async function mountHomeLensScene(
     }
   }
 
+  transitionController.setFullFramePrewarmHandler((width, height) => {
+    if (disposed) return;
+    ensureFullFrameCompositor(width, height);
+    if (fullFramePassScene && fullFramePassCamera) {
+      renderer.compile(fullFramePassScene, fullFramePassCamera);
+    }
+  });
+
   function explore(path?: string) {
     if (transitionController.isLockedForExplore() || disposed) return;
-    perfMark('mybi:explore-click');
-    transitionCommitted = false;
-
     const matchedPreview = path
       ? CYCLE_ORDER.find(id => cyclePaths[id] === path)
       : undefined;
+
+    if (!path && (!livePortal?.isReady() || !livePortal.hasRoomReady(currentCyclePage))) {
+      return;
+    }
+
+    perfMark('mybi:explore-click');
+    transitionCommitted = false;
+
     lockedPreviewId = matchedPreview ?? currentCyclePage;
     const targetPath = path ?? cyclePaths[lockedPreviewId];
     const targetRoomId = PREVIEW_TO_ROOM[lockedPreviewId];
@@ -436,7 +436,9 @@ export async function mountHomeLensScene(
             Promise.resolve(options.onTransitionStart?.(targetPath)).finally(() => commitNavigation(targetPath));
             return;
           }
-          portal.setRoom(lockedPreviewId);
+          if (portal.hasRoomReady(lockedPreviewId)) {
+            portal.setRoom(lockedPreviewId);
+          }
           void transitionController.startTransition({
             previewId: lockedPreviewId,
             roomId: targetRoomId,
@@ -460,7 +462,9 @@ export async function mountHomeLensScene(
       return;
     }
 
-    livePortal.setRoom(lockedPreviewId);
+    if (livePortal.hasRoomReady(lockedPreviewId)) {
+      livePortal.setRoom(lockedPreviewId);
+    }
 
     void transitionController.startTransition({
       previewId: lockedPreviewId,
@@ -501,80 +505,102 @@ export async function mountHomeLensScene(
       livePortal?.setPointer(pointerX, pointerY);
 
       if (!prefersReducedMotion) {
-        // Start slightly open on boot and lift the cosine duty cycle so the iris
-        // never lingers shut for seconds while cycling between rooms.
-        irisCyclePhase = sceneElapsed * 1.45 + 0.65;
-        const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
-        let easedIris = Math.pow(cycle, 0.58);
-
-        const cycleBucket = Math.floor(irisCyclePhase / (Math.PI * 2));
-        if (cycleBucket !== lastCycleBucket) {
-          lastCycleBucket = cycleBucket;
-          const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
-          const nextCandidate = CYCLE_ORDER[nextSlot];
-          const nextRoomId = PREVIEW_TO_ROOM[nextCandidate];
-          const candidateReady = Boolean(
-            livePortal?.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(nextRoomId),
-          );
-          if (candidateReady) {
-            activeCycleSlot = nextSlot;
-            currentCyclePage = nextCandidate;
-            holdingReadyPreview = false;
-          } else {
-            // Keep displaying current ready destination instead of closing onto an unready room.
-            holdingReadyPreview = true;
-          }
-        } else if (holdingReadyPreview) {
-          const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
-          const nextCandidate = CYCLE_ORDER[nextSlot];
-          if (livePortal?.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(PREVIEW_TO_ROOM[nextCandidate])) {
-            activeCycleSlot = nextSlot;
-            currentCyclePage = nextCandidate;
-            holdingReadyPreview = false;
-          } else {
-            easedIris = Math.max(easedIris, 0.82);
-          }
+        const liveReady = Boolean(livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage));
+        if (liveReady && !firstPortalRendered && livePortal) {
+          livePortal.setRoom(currentCyclePage);
+          livePortal.renderPortal(0, globalElapsed, true);
+          firstPortalRendered = true;
+          perfMark('mybi:first-portal-render');
         }
 
-        openAction.paused = true;
-        openAction.time = openDuration * (0.04 + 0.88 * easedIris);
-        setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
-        const portalAlpha = easedIris > 0.025 ? Math.min(1, (easedIris - 0.025) / 0.12) : 0;
-        previewMaterial.uniforms.previewOpacity.value = portalAlpha;
-        previewMaterial.uniforms.detailZoom.value = 0;
-        previewMaterial.uniforms.uProjectionAlignment.value = 0;
-        previewMaterial.uniforms.uTargetAspect.value = 1;
-        previewDisc.visible = portalAlpha > 0.005;
+        if (!liveReady || !firstPortalRendered || !livePortal) {
+          // Keep physical iris strictly shut until live StudioWorld portal renders its first frame.
+          openAction.paused = true;
+          openAction.time = 0;
+          setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
+          previewMaterial.uniforms.previewOpacity.value = 0;
+          previewMaterial.uniforms.detailZoom.value = 0;
+          previewMaterial.uniforms.uProjectionAlignment.value = 0;
+          previewMaterial.uniforms.uTargetAspect.value = 1;
+          previewDisc.visible = false;
+        } else {
+          if (cycleStartElapsed === null) {
+            cycleStartElapsed = sceneElapsed;
+          }
+          irisCyclePhase = Math.max(0, sceneElapsed - cycleStartElapsed) * 1.45;
+          const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
+          let easedIris = Math.pow(cycle, 0.58);
 
-        if (portalAlpha > 0.005) {
-          if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
+          const cycleBucket = Math.floor(irisCyclePhase / (Math.PI * 2));
+          if (cycleBucket !== lastCycleBucket) {
+            lastCycleBucket = cycleBucket;
+            const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
+            const nextCandidate = CYCLE_ORDER[nextSlot];
+            const nextRoomId = PREVIEW_TO_ROOM[nextCandidate];
+            const candidateReady = Boolean(
+              livePortal.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(nextRoomId),
+            );
+            if (candidateReady) {
+              activeCycleSlot = nextSlot;
+              currentCyclePage = nextCandidate;
+              holdingReadyPreview = false;
+            } else {
+              // Keep displaying current ready destination instead of closing onto an unready room.
+              holdingReadyPreview = true;
+            }
+          } else if (holdingReadyPreview) {
+            const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
+            const nextCandidate = CYCLE_ORDER[nextSlot];
+            if (livePortal.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(PREVIEW_TO_ROOM[nextCandidate])) {
+              activeCycleSlot = nextSlot;
+              currentCyclePage = nextCandidate;
+              holdingReadyPreview = false;
+            } else {
+              easedIris = Math.max(easedIris, 0.82);
+            }
+          }
+
+          openAction.paused = true;
+          openAction.time = openDuration * (0.92 * easedIris);
+          setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
+          const portalVisible = easedIris > 0.015;
+          previewMaterial.uniforms.previewOpacity.value = portalVisible ? 1 : 0;
+          previewMaterial.uniforms.detailZoom.value = 0;
+          previewMaterial.uniforms.uProjectionAlignment.value = 0;
+          previewMaterial.uniforms.uTargetAspect.value = 1;
+          previewDisc.visible = portalVisible;
+
+          if (portalVisible) {
             livePortal.setRoom(currentCyclePage);
             livePortal.renderPortal(delta, globalElapsed);
-            if (!firstPortalRendered) {
-              firstPortalRendered = true;
-              perfMark('mybi:first-portal-render');
-            }
             previewMaterial.uniforms.previewMap.value = livePortal.texture;
             previewMaterial.uniforms.uNeedsEncode.value = 0;
-          } else {
-            previewMaterial.uniforms.previewMap.value = previewTextures[currentCyclePage];
-            previewMaterial.uniforms.uNeedsEncode.value = 1;
           }
         }
       } else {
         setDiagnosticPreviewRoom('marketing');
-        previewMaterial.uniforms.previewOpacity.value = 0.92;
         previewMaterial.uniforms.detailZoom.value = 0;
         previewMaterial.uniforms.uProjectionAlignment.value = 0;
         previewMaterial.uniforms.uTargetAspect.value = 1;
-        if (livePortal?.isReady()) {
+        if (livePortal?.isReady() && livePortal.hasRoomReady('business-marketing')) {
+          livePortal.setRoom('business-marketing');
+          livePortal.renderPortal(0, globalElapsed, true);
+          if (!firstPortalRendered) {
+            firstPortalRendered = true;
+            perfMark('mybi:first-portal-render');
+          }
+          openAction.paused = true;
+          openAction.time = openDuration * 0.88;
           previewMaterial.uniforms.previewMap.value = livePortal.texture;
           previewMaterial.uniforms.uNeedsEncode.value = 0;
+          previewMaterial.uniforms.previewOpacity.value = 1;
+          previewDisc.visible = true;
         } else {
-          previewMaterial.uniforms.previewMap.value = previewTextures['business-marketing'];
-          previewMaterial.uniforms.uNeedsEncode.value = 1;
+          openAction.paused = true;
+          openAction.time = 0;
+          previewMaterial.uniforms.previewOpacity.value = 0;
+          previewDisc.visible = false;
         }
-        previewDisc.visible = true;
       }
 
       mixer.update(delta);
@@ -606,18 +632,30 @@ export async function mountHomeLensScene(
 
     if (activePhase === 'PREPARING') {
       // Hold lens & portal steady while shaders, RenderPipeline, and destination assets prepare.
+      // Never display any static fallback texture inside the lens.
       if (livePortal?.isReady() && livePortal.hasRoomReady(lockedPreviewId)) {
         livePortal.setRoom(lockedPreviewId);
         livePortal.renderPortal(delta, globalElapsed, true);
         previewMaterial.uniforms.previewMap.value = livePortal.texture;
         previewMaterial.uniforms.uNeedsEncode.value = 0;
+        previewMaterial.uniforms.previewOpacity.value = 1;
+        previewDisc.visible = true;
+      } else if (livePortal?.isReady() && livePortal.hasRoomReady(currentCyclePage)) {
+        livePortal.setRoom(currentCyclePage);
+        livePortal.renderPortal(delta, globalElapsed, true);
+        previewMaterial.uniforms.previewMap.value = livePortal.texture;
+        previewMaterial.uniforms.uNeedsEncode.value = 0;
+        previewMaterial.uniforms.previewOpacity.value = 1;
+        previewDisc.visible = true;
       } else {
-        previewMaterial.uniforms.previewMap.value = previewTextures[lockedPreviewId];
-        previewMaterial.uniforms.uNeedsEncode.value = 1;
+        openAction.paused = true;
+        openAction.time = 0;
+        mixer.update(0);
+        previewMaterial.uniforms.previewOpacity.value = 0;
+        previewDisc.visible = false;
       }
       previewMaterial.uniforms.uTargetAspect.value = 1;
       previewMaterial.uniforms.uProjectionAlignment.value = 0;
-      previewDisc.visible = true;
       return;
     }
 
@@ -798,6 +836,7 @@ export async function mountHomeLensScene(
   function disposeResources() {
     if (disposed) return;
     disposed = true;
+    transitionController.setFullFramePrewarmHandler(null);
     setDiagnosticLockedDestination(null);
     const activePhase = transitionController.getPhase();
     if (activePhase === 'PREPARING' || activePhase === 'APPROACH') {
@@ -823,7 +862,7 @@ export async function mountHomeLensScene(
       fullFramePassScene = null;
       fullFramePassCamera = null;
       disposeModel(model);
-      Object.values(previewTextures).forEach(texture => texture.dispose());
+      emptyPortalTexture.dispose();
       livePortal?.dispose();
       previewGeometry.dispose();
       previewMaterial.dispose();
@@ -850,11 +889,11 @@ export async function mountHomeLensScene(
   }
 
   reportHomeLensStage('compiling', 0.94);
-  Object.values(previewTextures).forEach(texture => renderer.initTexture(texture));
-  previewMaterial.uniforms.previewMap.value = previewTextures['business-marketing'];
-  previewMaterial.uniforms.uNeedsEncode.value = 1;
-  previewMaterial.uniforms.previewOpacity.value = 0.92;
-  previewDisc.visible = true;
+  renderer.initTexture(emptyPortalTexture);
+  previewMaterial.uniforms.previewMap.value = emptyPortalTexture;
+  previewMaterial.uniforms.uNeedsEncode.value = 0;
+  previewMaterial.uniforms.previewOpacity.value = 0;
+  previewDisc.visible = false;
 
   perfMark('mybi:lens-compile-start');
   await renderer.compileAsync(scene, camera);
@@ -890,7 +929,7 @@ export async function mountHomeLensScene(
     },
     onContextRestored: restoredRenderer => {
       scene.environment = webgl.getSharedRoomEnvironment().texture;
-      Object.values(previewTextures).forEach(texture => restoredRenderer.initTexture(texture));
+      restoredRenderer.initTexture(emptyPortalTexture);
     },
     dispose: () => {
       disposeResources();
@@ -900,7 +939,7 @@ export async function mountHomeLensScene(
   warmBackgroundStudioAssets();
   reportHomeLensStage('ready', 1);
 
-  // Boot live 3D studio portal asynchronously after homepage lens renders immediately.
+  // Boot live 3D studio portal cleanly; iris stays shut until first live StudioWorld frame renders.
   livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
     .then(portal => {
       if (disposed || signal.aborted) {
@@ -914,10 +953,13 @@ export async function mountHomeLensScene(
         firstPortalRendered = true;
         perfMark('mybi:first-portal-render');
       }
-      if (prefersReducedMotion) {
+      if (prefersReducedMotion && livePortal.hasRoomReady('business-marketing')) {
+        openAction.paused = true;
+        openAction.time = openDuration * 0.88;
+        mixer.update(0);
         previewMaterial.uniforms.previewMap.value = livePortal.texture;
         previewMaterial.uniforms.uNeedsEncode.value = 0;
-        previewMaterial.uniforms.previewOpacity.value = 0.92;
+        previewMaterial.uniforms.previewOpacity.value = 1;
         previewDisc.visible = true;
         webgl.renderImmediate('home');
       }
@@ -925,7 +967,7 @@ export async function mountHomeLensScene(
     })
     .catch(error => {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        console.warn('Live water-drop portal unavailable; keeping static preview.', error);
+        console.warn('Live water-drop portal unavailable; keeping iris closed.', error);
       }
       return undefined;
     });
