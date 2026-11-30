@@ -1,5 +1,6 @@
 import type { StudioRoomId } from '../digitalScene/config';
-import type { TransitionDiagnosticsSnapshot } from '../transitions/types';
+import type { OpticalPresetId, OpticalTransitionConfig } from '../transitions/opticalConfig';
+import type { TransitionDiagnosticsSnapshot, TransitionLabDiagnostics } from '../transitions/types';
 import type { StudioWebGLController } from '../webgl/types';
 import { createStudioWorld } from './StudioWorld';
 import type { StudioWorld, StudioWorldDiagnostics } from './types';
@@ -17,8 +18,17 @@ declare global {
       getDiagnostics: () => StudioWorldDiagnostics | null;
       getWebGLStats: () => ReturnType<StudioWebGLController['getStats']> | null;
       getTransitionDiagnostics?: () => TransitionDiagnosticsSnapshot | null;
-      scrubTransition?: (progress: number) => void;
+      getLabDiagnostics?: () => TransitionLabDiagnostics | null;
+      scrubTransition?: (progress: number | null) => void;
       replayTransition?: () => void;
+      setTransitionPaused?: (paused: boolean) => void;
+      setTransitionPlaybackSpeed?: (speed: number) => void;
+      setTransitionDuration?: (seconds: number) => void;
+      getOpticalConfig?: () => OpticalTransitionConfig;
+      setOpticalConfig?: (config: OpticalTransitionConfig) => void;
+      applyOpticalPreset?: (presetId: OpticalPresetId) => void;
+      cancelTransition?: () => void;
+      startLabTransition?: (path?: string, paused?: boolean) => void;
     };
   }
 }

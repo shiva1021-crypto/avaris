@@ -15,11 +15,17 @@ import {
   type LensApertureRefs,
 } from './LensPortalTransition';
 import type { Phase4CompositeHook } from './shaders/portalComposite';
+import {
+  type OpticalPresetId,
+  type OpticalTransitionConfig,
+} from './opticalConfig';
+import { OpticalPhase4Runtime, type Phase4ExtendedHookParams } from './opticalRuntime';
 import type {
   CameraPose,
   Phase4CompositeHookParams,
   ProjectedApertureMetrics,
   TransitionDiagnosticsSnapshot,
+  TransitionLabDiagnostics,
   TransitionPhase,
 } from './types';
 
@@ -79,14 +85,18 @@ export class TransitionController {
 
   private state: TransitionPhase = 'IDLE';
   private durationSeconds = 1.65;
+  private playbackSpeed = 1;
+  private paused = false;
   private transitionElapsed = 0;
   private progress = 0;
   private scrubProgress: number | null = null;
+  private lastElapsedTime = 0;
   private approachFrameCount = 0;
   private recordedFirstCameraMove = false;
   private adaptiveTransitionScale = 1;
   private slowApproachFrames = 0;
   private fastApproachFrames = 0;
+  private readonly opticalRuntime = new OpticalPhase4Runtime();
 
   private lockedPreviewId: PreviewId | null = null;
   private lockedRoomId: StudioRoomId | null = null;
@@ -106,6 +116,7 @@ export class TransitionController {
   );
 
   private pipeline: RenderPipeline | null = null;
+  private claimedPipelineRef: RenderPipeline | null = null;
   private destinationTarget: THREE.WebGLRenderTarget | null = null;
   private unsubscribeForeground: (() => void) | null = null;
 
@@ -138,6 +149,9 @@ export class TransitionController {
     this.studioWorld = studioWorld;
     this.mobile = mobile;
     this.syncDrawingBufferSize();
+    this.registerPhase4Hook(params => {
+      this.opticalRuntime.evaluate(params as Phase4ExtendedHookParams);
+    });
   }
 
   getPhase(): TransitionPhase {
@@ -174,7 +188,100 @@ export class TransitionController {
   }
 
   setDuration(seconds: number) {
-    this.durationSeconds = Math.max(0.2, seconds);
+    this.durationSeconds = Math.max(0.2, Math.min(8, seconds));
+    if (this.scrubProgress !== null) {
+      this.transitionElapsed = this.scrubProgress * this.durationSeconds;
+    }
+  }
+
+  getPlaybackSpeed(): number {
+    return this.playbackSpeed;
+  }
+
+  setPlaybackSpeed(speed: number) {
+    this.playbackSpeed = Math.max(0.1, Math.min(2, speed));
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  setPaused(paused: boolean) {
+    this.paused = paused;
+    if (!paused) {
+      this.scrubProgress = null;
+      this.webgl.resetFrameClock();
+    }
+  }
+
+  getOpticalConfig(): OpticalTransitionConfig {
+    return this.opticalRuntime.getConfig();
+  }
+
+  setOpticalConfig(config: OpticalTransitionConfig) {
+    this.opticalRuntime.setConfig(config);
+    if (this.state === 'IDLE' || this.state === 'DESTINATION') {
+      this.opticalRuntime.clearPipeline(this.pipeline ?? this.claimedPipelineRef);
+    }
+    this.renderLabImmediateIfActive();
+  }
+
+  applyOpticalPreset(presetId: OpticalPresetId) {
+    this.opticalRuntime.applyPreset(presetId);
+    if (this.state === 'IDLE' || this.state === 'DESTINATION') {
+      this.opticalRuntime.clearPipeline(this.pipeline ?? this.claimedPipelineRef);
+    }
+    this.renderLabImmediateIfActive();
+  }
+
+  resetOpticalBaseline() {
+    this.applyOpticalPreset('clean-baseline');
+  }
+
+  private renderLabImmediateIfActive() {
+    if (this.state === 'PREPARING' || this.state === 'APPROACH' || this.state === 'CROSSOVER') {
+      this.webgl.renderImmediate('home');
+    } else if (this.state === 'SETTLING' || this.state === 'DESTINATION') {
+      this.notifyPhase4Hooks(
+        this.progress,
+        this.lastMetrics?.projectedCenterUv ?? { x: 0.5, y: 0.5 },
+        this.lastMetrics?.apertureCoverage ?? 1.05,
+        this.lastCameraVelocity,
+        this.claimedPipelineRef ?? this.pipeline,
+        this.lastElapsedTime,
+      );
+      this.webgl.renderImmediate('studio');
+    }
+  }
+
+  private notifyPhase4Hooks(
+    progress: number,
+    projectedLensCenter: { x: number; y: number },
+    apertureCoverage: number,
+    cameraVelocity: number,
+    pipeline: RenderPipeline | null,
+    elapsedTime: number,
+  ) {
+    if (this.phase4Hooks.size === 0) return;
+    const params: Phase4ExtendedHookParams = {
+      progress,
+      projectedLensCenter,
+      apertureCoverage,
+      cameraVelocity,
+      drawingBufferResolution: {
+        width: this.drawingBufferWidth,
+        height: this.drawingBufferHeight,
+      },
+      destinationTexture: this.destinationTarget?.texture ?? null,
+      direction: 'forward',
+      phase: this.state,
+      elapsedTime,
+      lastFrameDurationMs: this.lastFrameDurationMs,
+      gpuFrameMs: this.webgl.getLastGpuFrameMs(),
+      reducedMotion: this.webgl.reducedMotion,
+      pipeline,
+    };
+    this.phase4Hooks.forEach(hook => hook(params as Phase4CompositeHookParams));
   }
 
   registerPhase4Hook(hook: Phase4CompositeHook): () => void {
@@ -279,6 +386,9 @@ export class TransitionController {
     this.handoffClaimed = false;
     this.routeCommitFrame = null;
     this.firstDestinationFrame = null;
+    this.claimedPipelineRef = null;
+    this.opticalRuntime.resetBudgetTracker();
+    this.opticalRuntime.clearPipeline(this.pipeline);
 
     this.lockedPreviewId = request.previewId;
     this.lockedRoomId = request.roomId;
@@ -332,8 +442,13 @@ export class TransitionController {
       perfMeasure('mybi:preparing', 'mybi:prepare-start', 'mybi:prepare-end');
 
       // Reset playback clock right when visual transition begins so prep time never skews motion.
-      this.transitionElapsed = 0;
-      this.progress = 0;
+      if (this.scrubProgress !== null) {
+        this.progress = this.scrubProgress;
+        this.transitionElapsed = this.scrubProgress * this.durationSeconds;
+      } else {
+        this.transitionElapsed = 0;
+        this.progress = 0;
+      }
       this.approachFrameCount = 0;
       this.recordedFirstCameraMove = false;
       this.adaptiveTransitionScale = 1;
@@ -350,6 +465,7 @@ export class TransitionController {
         this.currentTransitionPose = captureCameraPose(this.transitionCamera);
         this.studioWorld.prepareRender('destination', request.roomId);
         this.pipeline?.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+        this.opticalRuntime.clearPipeline(this.pipeline);
         this.webgl.beginHandover('studio');
         this.state = 'CROSSOVER';
         this.commitRouteNow();
@@ -382,6 +498,7 @@ export class TransitionController {
     apertureRefs: LensApertureRefs,
   ): TransitionFrameOutput {
     const startMs = performance.now();
+    this.lastElapsedTime = globalElapsed;
 
     if (this.state === 'PREPARING') {
       return {
@@ -418,6 +535,14 @@ export class TransitionController {
       this.currentTransitionPose = captureCameraPose(this.transitionCamera);
       this.studioWorld.prepareRender('destination', this.lockedRoomId ?? 'marketing');
       this.pipeline?.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+      this.notifyPhase4Hooks(
+        this.progress,
+        this.lastMetrics?.projectedCenterUv ?? { x: 0.5, y: 0.5 },
+        this.lastMetrics?.apertureCoverage ?? 1.05,
+        this.lastCameraVelocity,
+        this.pipeline,
+        globalElapsed,
+      );
       this.commitRouteNow();
       return {
         phase: this.state,
@@ -444,8 +569,8 @@ export class TransitionController {
     if (this.scrubProgress !== null) {
       this.progress = this.scrubProgress;
       this.transitionElapsed = this.scrubProgress * this.durationSeconds;
-    } else {
-      this.transitionElapsed += delta;
+    } else if (!this.paused) {
+      this.transitionElapsed += delta * this.playbackSpeed;
       this.progress = Math.min(0.96, this.transitionElapsed / this.durationSeconds);
     }
 
@@ -492,7 +617,11 @@ export class TransitionController {
     );
     homeCamera.lookAt(aperture.center.x, aperture.center.y, aperture.center.z);
     homeCamera.updateMatrixWorld(true);
-    this.lastCameraVelocity = delta > 0 ? Math.abs(homeCamera.position.z - prevZ) / delta : 0;
+    if (!this.paused && this.scrubProgress === null && delta > 0) {
+      this.lastCameraVelocity = Math.abs(homeCamera.position.z - prevZ) / (delta * Math.max(0.1, this.playbackSpeed));
+    } else if (this.paused || this.scrubProgress !== null) {
+      this.lastCameraVelocity = 0;
+    }
 
     if (!this.recordedFirstCameraMove && cameraPushAlpha > 0.001) {
       this.recordedFirstCameraMove = true;
@@ -508,6 +637,16 @@ export class TransitionController {
     );
     metrics.frontBezelWorldZ = aperture.frontBezelWorldZ;
     this.lastMetrics = metrics;
+
+    // Invoke registered Phase 4 optical hooks immediately BEFORE compositing the transition target.
+    this.notifyPhase4Hooks(
+      u,
+      metrics.projectedCenterUv,
+      metrics.apertureCoverage,
+      this.lastCameraVelocity,
+      this.pipeline,
+      globalElapsed,
+    );
 
     // Render single authoritative destination texture continuously throughout APPROACH
     // so zero dual-texture projection ghosting can ever occur.
@@ -548,25 +687,9 @@ export class TransitionController {
       this.studioWorld.recordDestinationRender();
     }
 
-    // Notify Phase 4 extensibility hooks.
-    if (this.phase4Hooks.size > 0) {
-      const params: Phase4CompositeHookParams = {
-        progress: u,
-        projectedLensCenter: metrics.projectedCenterUv,
-        apertureCoverage: metrics.apertureCoverage,
-        cameraVelocity: this.lastCameraVelocity,
-        drawingBufferResolution: {
-          width: this.drawingBufferWidth,
-          height: this.drawingBufferHeight,
-        },
-        destinationTexture: this.destinationTarget?.texture ?? null,
-        direction: 'forward',
-      };
-      this.phase4Hooks.forEach(hook => hook(params));
-    }
-
     // Require true optical viewport coverage before handover — never force a progress-only cut.
     if (
+      !this.paused &&
       this.scrubProgress === null &&
       u >= 0.78 &&
       metrics.allCornersCovered &&
@@ -621,6 +744,7 @@ export class TransitionController {
 
     const claimedPipeline = this.pipeline ?? this.studioWorld.acquirePipeline();
     claimedPipeline.setTransitionScale(1);
+    this.claimedPipelineRef = claimedPipeline;
     this.unsubscribeForeground?.();
     this.unsubscribeForeground = null;
     this.releaseTransientTargets();
@@ -633,6 +757,9 @@ export class TransitionController {
       this.firstDestinationFrame = this.webgl.frameIndex;
     }
     this.state = this.webgl.reducedMotion ? 'DESTINATION' : 'SETTLING';
+    if (this.webgl.reducedMotion) {
+      this.opticalRuntime.clearPipeline(claimedPipeline);
+    }
 
     const remainingSeconds = this.webgl.reducedMotion
       ? 0
@@ -647,39 +774,84 @@ export class TransitionController {
     };
   }
 
-  advanceSettling(delta: number) {
+  advanceSettling(delta: number, globalElapsed = this.lastElapsedTime) {
     if (this.state !== 'SETTLING') return;
-    this.transitionElapsed += delta;
-    this.progress = Math.min(1, this.transitionElapsed / this.durationSeconds);
-    if (this.progress >= 1) {
+    this.lastElapsedTime = globalElapsed;
+    if (this.scrubProgress !== null) {
+      this.progress = this.scrubProgress;
+      this.transitionElapsed = this.scrubProgress * this.durationSeconds;
+    } else if (!this.paused) {
+      this.transitionElapsed += delta * this.playbackSpeed;
+      this.progress = Math.min(1, this.transitionElapsed / this.durationSeconds);
+    }
+    if (this.progress >= 1 && !this.paused && this.scrubProgress === null) {
       this.state = 'DESTINATION';
       this.studioWorld.setWarmupPaused(false);
+      this.opticalRuntime.clearPipeline(this.claimedPipelineRef ?? this.pipeline);
+      this.claimedPipelineRef = null;
       perfMark('mybi:transition-complete');
       perfMeasure('mybi:total-explore-to-complete', 'mybi:explore-click', 'mybi:transition-complete');
+      return;
     }
+    this.notifyPhase4Hooks(
+      this.progress,
+      this.lastMetrics?.projectedCenterUv ?? { x: 0.5, y: 0.5 },
+      this.lastMetrics?.apertureCoverage ?? 1.05,
+      this.lastCameraVelocity,
+      this.claimedPipelineRef ?? this.pipeline,
+      globalElapsed,
+    );
   }
 
   completeDestinationImmediate() {
     this.progress = 1;
     this.state = 'DESTINATION';
+    this.paused = false;
+    this.scrubProgress = null;
     this.studioWorld.setWarmupPaused(false);
+    this.opticalRuntime.clearPipeline(this.claimedPipelineRef ?? this.pipeline);
+    this.claimedPipelineRef = null;
   }
 
-  scrubTo(progress: number) {
-    if (!import.meta.env.DEV || !this.isActive()) return;
-    this.scrubProgress = Math.max(0, Math.min(0.95, progress));
-    this.webgl.renderImmediate('home');
+  scrubTo(progress: number | null) {
+    if (!import.meta.env.DEV) return;
+    if (progress === null) {
+      this.scrubProgress = null;
+      return;
+    }
+    const clamped = Math.max(0, Math.min(0.995, progress));
+    this.scrubProgress = clamped;
+    this.paused = true;
+    this.progress = clamped;
+    this.transitionElapsed = clamped * this.durationSeconds;
+    if (this.state === 'PREPARING' || this.state === 'APPROACH' || this.state === 'CROSSOVER') {
+      this.webgl.renderImmediate('home');
+    } else if (this.state === 'SETTLING' || this.state === 'DESTINATION') {
+      this.notifyPhase4Hooks(
+        this.progress,
+        this.lastMetrics?.projectedCenterUv ?? { x: 0.5, y: 0.5 },
+        this.lastMetrics?.apertureCoverage ?? 1.05,
+        0,
+        this.claimedPipelineRef ?? this.pipeline,
+        this.lastElapsedTime,
+      );
+      this.webgl.renderImmediate('studio');
+    }
   }
 
   replay() {
     if (!import.meta.env.DEV) return;
     this.scrubProgress = null;
+    this.paused = false;
     this.replayCallback?.();
   }
 
   cancelToIdle() {
     this.activeSessionToken += 1;
     this.studioWorld.setWarmupPaused(false);
+    this.opticalRuntime.clearPipeline(this.claimedPipelineRef ?? this.pipeline);
+    this.claimedPipelineRef = null;
+    this.paused = false;
     this.state = 'IDLE';
     this.progress = 0;
     this.transitionElapsed = 0;
@@ -691,6 +863,16 @@ export class TransitionController {
     this.onCommitRoute = null;
     this.releaseTransientTargets();
     this.disposeOwnedPipelineIfUnclaimed();
+  }
+
+  getLabDiagnostics(): TransitionLabDiagnostics {
+    return {
+      ...this.getDiagnostics(),
+      paused: this.paused,
+      playbackSpeed: this.playbackSpeed,
+      durationSeconds: this.durationSeconds,
+      opticalEnvelope: this.opticalRuntime.getLastEnvelope(),
+    };
   }
 
   getDiagnostics(): TransitionDiagnosticsSnapshot {
@@ -767,8 +949,16 @@ export function acquireTransitionController(
     window.__MYBI_DEV__ = {
       ...window.__MYBI_DEV__!,
       getTransitionDiagnostics: () => controller.getDiagnostics(),
-      scrubTransition: (p: number) => controller.scrubTo(p),
+      getLabDiagnostics: () => controller.getLabDiagnostics(),
+      scrubTransition: (p: number | null) => controller.scrubTo(p),
       replayTransition: () => controller.replay(),
+      setTransitionPaused: (paused: boolean) => controller.setPaused(paused),
+      setTransitionPlaybackSpeed: (speed: number) => controller.setPlaybackSpeed(speed),
+      setTransitionDuration: (seconds: number) => controller.setDuration(seconds),
+      getOpticalConfig: () => controller.getOpticalConfig(),
+      setOpticalConfig: (config: OpticalTransitionConfig) => controller.setOpticalConfig(config),
+      applyOpticalPreset: (presetId: OpticalPresetId) => controller.applyOpticalPreset(presetId),
+      cancelTransition: () => controller.cancelToIdle(),
     };
   }
 

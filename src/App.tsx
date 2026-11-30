@@ -24,6 +24,10 @@ const DigitalMarketingPage = lazy(() =>
 );
 let destinationStudioPreload: Promise<void> | null = null;
 
+const TransitionLabPanel = import.meta.env.DEV
+  ? lazy(() => import('./dev/TransitionLabPanel'))
+  : null;
+
 function preloadDestinationStudio(): Promise<void> {
   if (!destinationStudioPreload) {
     destinationStudioPreload = import('./DigitalMarketingPage')
@@ -174,6 +178,10 @@ function AppRouter() {
   const { ensureHost } = useStudioWebGL();
   const [pathname, setPathname] = useState(() => normalizePath(window.location.pathname));
   const [spaNavigated, setSpaNavigated] = useState(false);
+  const [transitionLabActive] = useState(() => (
+    import.meta.env.DEV &&
+    new URLSearchParams(window.location.search).get('transitionLab') === '1'
+  ));
 
   const prepareRouteTransition = useCallback(() => (
     Promise.all([ensureHost(), preloadDestinationStudio()]).then(() => {})
@@ -186,8 +194,9 @@ function AppRouter() {
       return;
     }
     const nextPath = normalizePath(url.pathname);
-    if (nextPath === normalizePath(window.location.pathname) && url.search === window.location.search && url.hash === window.location.hash) return;
-    window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    const search = transitionLabActive && !url.search ? '?transitionLab=1' : url.search;
+    if (nextPath === normalizePath(window.location.pathname) && search === window.location.search && url.hash === window.location.hash) return;
+    window.history.pushState({}, '', `${url.pathname}${search}${url.hash}`);
     if (STUDIO_ROUTES[nextPath] && CachedDigitalMarketingPage) {
       // Synchronous flush commits destination UI on the exact handover frame (zero 1-frame DOM lag).
       flushSync(() => {
@@ -212,36 +221,52 @@ function AppRouter() {
   }, []);
 
   const initialStudioRoom = STUDIO_ROUTES[pathname];
+  const labOverlay =
+    import.meta.env.DEV && transitionLabActive && TransitionLabPanel ? (
+      <Suspense fallback={null}>
+        <TransitionLabPanel pathname={pathname} navigate={navigate} />
+      </Suspense>
+    ) : null;
+
   if (initialStudioRoom) {
     if (CachedDigitalMarketingPage) {
       const SyncDigitalMarketingPage = CachedDigitalMarketingPage;
       return (
-        <SyncDigitalMarketingPage
-          key="studio-room"
-          initialRoom={initialStudioRoom}
-          navigate={navigate}
-          suppressArrivalVeil={spaNavigated}
-        />
+        <>
+          <SyncDigitalMarketingPage
+            key="studio-room"
+            initialRoom={initialStudioRoom}
+            navigate={navigate}
+            suppressArrivalVeil={spaNavigated}
+          />
+          {labOverlay}
+        </>
       );
     }
     return (
-      <Suspense fallback={spaNavigated ? null : <div className="lens-blackout lens-arrival" aria-hidden="true" />}>
-        <DigitalMarketingPage
-          key="studio-room"
-          initialRoom={initialStudioRoom}
-          navigate={navigate}
-          suppressArrivalVeil={spaNavigated}
-        />
-      </Suspense>
+      <>
+        <Suspense fallback={spaNavigated ? null : <div className="lens-blackout lens-arrival" aria-hidden="true" />}>
+          <DigitalMarketingPage
+            key="studio-room"
+            initialRoom={initialStudioRoom}
+            navigate={navigate}
+            suppressArrivalVeil={spaNavigated}
+          />
+        </Suspense>
+        {labOverlay}
+      </>
     );
   }
 
   return (
-    <StudioApp
-      pathname={pathname}
-      navigate={navigate}
-      onPrepareRouteTransition={prepareRouteTransition}
-    />
+    <>
+      <StudioApp
+        pathname={pathname}
+        navigate={navigate}
+        onPrepareRouteTransition={prepareRouteTransition}
+      />
+      {labOverlay}
+    </>
   );
 }
 

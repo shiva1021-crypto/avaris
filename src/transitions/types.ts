@@ -1,6 +1,8 @@
 import type * as THREE from 'three';
+import type { RenderPipeline } from '../digitalExperience/core/RenderPipeline';
 import type { StudioRoomId } from '../digitalScene/config';
 import type { PreviewId } from '../homeLens/assets';
+import type { OpticalEnvelopeSnapshot } from './opticalConfig';
 
 export type TransitionPhase =
   | 'IDLE'
@@ -35,6 +37,19 @@ export interface Phase4CompositeHookParams {
   drawingBufferResolution: { width: number; height: number };
   destinationTexture: THREE.Texture | null;
   direction: 'forward' | 'reverse';
+  phase?: TransitionPhase;
+  elapsedTime?: number;
+  lastFrameDurationMs?: number;
+  gpuFrameMs?: number | null;
+  reducedMotion?: boolean;
+  pipeline?: RenderPipeline | null;
+}
+
+export interface TransitionLabDiagnostics extends TransitionDiagnosticsSnapshot {
+  paused: boolean;
+  playbackSpeed: number;
+  durationSeconds: number;
+  opticalEnvelope: OpticalEnvelopeSnapshot;
 }
 
 export interface TransitionDiagnosticsSnapshot {

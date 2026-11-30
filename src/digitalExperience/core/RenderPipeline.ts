@@ -5,6 +5,15 @@ import {
   compositeFragmentShader,
   fullscreenVertexShader,
 } from '../shaders/post';
+import {
+  ZERO_OPTICAL_UNIFORM_STATE,
+  type OpticalShaderUniformState,
+} from '../../transitions/opticalConfig';
+import {
+  createOpticalUniforms,
+  opticalDistortionGlsl,
+  opticalDistortionUniformDeclarations,
+} from '../../transitions/shaders/opticalDistortion';
 import type { ReflectiveFloorMaterial } from '../materials/ReflectiveFloorMaterial';
 
 interface PipelineOptions {
@@ -31,19 +40,23 @@ function createTarget(depthBuffer = false, linear = false) {
 const foregroundMergeFragmentShader = `
   uniform sampler2D uBase;
   uniform sampler2D uForeground;
+  uniform vec2 uOpticalResolution;
+  ${opticalDistortionUniformDeclarations}
+  ${opticalDistortionGlsl}
   varying vec2 vUv;
 
   void main() {
-    vec4 fg = texture2D(uForeground, vUv);
+    vec2 sampleUv = computeOpticalSampleUv(vUv, uOpticalResolution);
+    vec4 fg = texture2D(uForeground, sampleUv);
     if (fg.a <= 0.001) {
-      gl_FragColor = texture2D(uBase, vUv);
+      gl_FragColor = texture2D(uBase, sampleUv);
       return;
     }
     gl_FragColor = vec4(fg.rgb, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
     vec3 fgEncoded = gl_FragColor.rgb;
-    vec3 baseEncoded = texture2D(uBase, vUv).rgb;
+    vec3 baseEncoded = texture2D(uBase, sampleUv).rgb;
     gl_FragColor = vec4(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), 1.0);
   }
 `;
@@ -114,6 +127,8 @@ export class RenderPipeline {
       uVignetteStrength: { value: 0.22 },
       uDistortion: { value: 0.006 },
       uGrain: { value: 0.006 },
+      uOpticalApplyInComposite: { value: 1 },
+      ...createOpticalUniforms(),
     },
     vertexShader: fullscreenVertexShader,
     fragmentShader: compositeFragmentShader,
@@ -124,6 +139,8 @@ export class RenderPipeline {
     uniforms: {
       uBase: { value: null },
       uForeground: { value: null },
+      uOpticalResolution: { value: new THREE.Vector2(1, 1) },
+      ...createOpticalUniforms(),
     },
     vertexShader: fullscreenVertexShader,
     fragmentShader: foregroundMergeFragmentShader,
@@ -131,6 +148,7 @@ export class RenderPipeline {
     depthWrite: false,
     toneMapped: true,
   });
+  private opticalActive = false;
 
   private width = 1;
   private height = 1;
@@ -251,6 +269,34 @@ export class RenderPipeline {
     this.compositeTempTarget?.setSize(this.scaledWidth, this.scaledHeight);
     this.foregroundTarget?.setSize(this.scaledWidth, this.scaledHeight);
     this.compositeMaterial.uniforms.uResolution.value.set(this.scaledWidth, this.scaledHeight);
+    this.foregroundMergeMaterial.uniforms.uOpticalResolution.value.set(this.scaledWidth, this.scaledHeight);
+  }
+
+  setOpticalState(state: OpticalShaderUniformState = ZERO_OPTICAL_UNIFORM_STATE) {
+    if (!state.active && !this.opticalActive) {
+      return;
+    }
+    this.opticalActive = state.active && state.qualityTier > 0;
+    const targets = [this.compositeMaterial.uniforms, this.foregroundMergeMaterial.uniforms];
+    for (let i = 0; i < targets.length; i += 1) {
+      const u = targets[i];
+      u.uOpticalActive.value = this.opticalActive ? 1 : 0;
+      u.uOpticalQuality.value = state.qualityTier;
+      u.uOpticalCenter.value.set(state.center[0], state.center[1]);
+      u.uOpticalTime.value = state.time;
+      u.uGlassEffective.value = state.glassEffective;
+      u.uGlassCurvature.value = state.glassCurvature;
+      u.uGlassRadius.value = state.glassRadius;
+      u.uGlassFalloff.value = state.glassFalloff;
+      u.uGlassMovementSpeed.value = state.glassMovementSpeed;
+      u.uGlassCenterProtection.value = state.glassCenterProtection;
+      u.uWarpEffective.value = state.warpEffective;
+      u.uWarpRadialCompression.value = state.warpRadialCompression;
+      u.uWarpPeripheralStretch.value = state.warpPeripheralStretch;
+      u.uWarpRadius.value = state.warpRadius;
+      u.uWarpCentralSharpness.value = state.warpCentralSharpness;
+      u.uWarpFalloff.value = state.warpFalloff;
+    }
   }
 
   addCleanForeground(object: THREE.Object3D) {
@@ -432,9 +478,10 @@ export class RenderPipeline {
       this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
       this.compositeMaterial.uniforms.uTime.value = elapsed;
 
-      if (visibleForeground.length > 0 && outputTarget !== null) {
-        // Off-screen target: write room composite to temp, encode clean foreground
-        // with identical ACESFilmic + sRGB output so preview & destination never pop.
+      if (visibleForeground.length > 0 && (outputTarget !== null || this.opticalActive)) {
+        // Off-screen or optical-active pass: composite base to temp, encode clean foreground
+        // with identical ACESFilmic + sRGB output, and apply unified optical warp before merge.
+        this.compositeMaterial.uniforms.uOpticalApplyInComposite.value = 0;
         this.ensureForegroundMergeTargets();
         this.renderPass(this.compositeMaterial, this.compositeTempTarget);
         passCount += 1;
@@ -465,6 +512,7 @@ export class RenderPipeline {
         this.renderPass(this.foregroundMergeMaterial, outputTarget);
         passCount += 1;
       } else {
+        this.compositeMaterial.uniforms.uOpticalApplyInComposite.value = 1;
         this.renderPass(this.compositeMaterial, outputTarget);
         passCount += 1;
 

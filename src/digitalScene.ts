@@ -81,7 +81,7 @@ export async function mountDigitalScene(
   function updateScene(delta: number, globalElapsed: number, hostReducedMotion: boolean) {
     if (disposed || !camera) return;
     reducedMotion = hostReducedMotion;
-    transitionController?.advanceSettling(delta);
+    transitionController?.advanceSettling(delta, globalElapsed);
     if (finePointer && !reducedMotion && delta > 0) {
       const ease = 1 - Math.exp(-delta * 4.2);
       pointerX += (pointerTargetX - pointerX) * ease;

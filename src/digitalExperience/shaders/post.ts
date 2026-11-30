@@ -1,3 +1,8 @@
+import {
+  opticalDistortionGlsl,
+  opticalDistortionUniformDeclarations,
+} from '../../transitions/shaders/opticalDistortion';
+
 export const fullscreenVertexShader = `
   varying vec2 vUv;
   void main() {
@@ -49,6 +54,9 @@ export const compositeFragmentShader = `
   uniform float uVignetteStrength;
   uniform float uDistortion;
   uniform float uGrain;
+  uniform float uOpticalApplyInComposite;
+  ${opticalDistortionUniformDeclarations}
+  ${opticalDistortionGlsl}
   varying vec2 vUv;
 
   float hash(vec2 p) {
@@ -56,16 +64,20 @@ export const compositeFragmentShader = `
   }
 
   void main() {
-    vec2 centered = vUv * 2.0 - 1.0;
+    vec2 baseUv = uOpticalApplyInComposite > 0.5
+      ? computeOpticalSampleUv(vUv, uResolution)
+      : vUv;
+    vec2 centered = baseUv * 2.0 - 1.0;
     float radius2 = dot(centered, centered);
-    vec2 warpedUv = 0.5 + centered * (0.5 + radius2 * uDistortion);
+    vec2 safeMin = vec2(1.0) / max(uResolution, vec2(1.0));
+    vec2 warpedUv = clamp(0.5 + centered * (0.5 + radius2 * uDistortion), safeMin, vec2(1.0) - safeMin);
 
     float edgeMask = 1.0;
 
     vec2 chroma = centered * radius2 * 0.00018;
-    float red = texture2D(uScene, warpedUv + chroma).r;
+    float red = texture2D(uScene, clamp(warpedUv + chroma, safeMin, vec2(1.0) - safeMin)).r;
     float green = texture2D(uScene, warpedUv).g;
-    float blue = texture2D(uScene, warpedUv - chroma).b;
+    float blue = texture2D(uScene, clamp(warpedUv - chroma, safeMin, vec2(1.0) - safeMin)).b;
     vec3 scene = vec3(red, green, blue);
     vec3 bloom = texture2D(uBloom, warpedUv).rgb;
 

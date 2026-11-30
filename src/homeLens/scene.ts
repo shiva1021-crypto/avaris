@@ -565,7 +565,8 @@ export async function mountHomeLensScene(
     }
 
     // APPROACH or CROSSOVER: render ONLY the single authoritative destination target (no livePortal duplicate pass).
-    const roughU = Math.min(0.95, transitionController.getDiagnostics().elapsedTransitionTime / transitionController.getDuration());
+    const preDiag = transitionController.getDiagnostics();
+    const roughU = Math.min(0.95, preDiag.progress || (preDiag.elapsedTransitionTime / transitionController.getDuration()));
     const roughAlign = Math.max(0, Math.min(1, roughU / 0.24));
     const alignS = roughAlign * roughAlign * (3 - 2 * roughAlign);
     const roughIris = Math.max(0, Math.min(1, roughU / 0.22));
@@ -791,6 +792,22 @@ export async function mountHomeLensScene(
       }
       return undefined;
     });
+
+  function startLabTransition(path?: string, startPaused = false) {
+    if (disposed) return;
+    transitionController.setPaused(startPaused);
+    if (startPaused) {
+      transitionController.scrubTo(transitionController.getDiagnostics().progress || 0);
+    }
+    explore(path);
+  }
+
+  if (import.meta.env.DEV) {
+    window.__MYBI_DEV__ = {
+      ...window.__MYBI_DEV__!,
+      startLabTransition,
+    };
+  }
 
   return {
     dispose,
