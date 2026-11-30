@@ -196,7 +196,19 @@ function AppRouter() {
       return;
     }
     const nextPath = normalizePath(url.pathname);
-    const search = transitionLabActive && !url.search ? '?transitionLab=1' : url.search;
+    const searchParams = new URLSearchParams(url.search);
+    const currentSearchParams = new URLSearchParams(window.location.search);
+    if (
+      currentSearchParams.get('transitionPreview') === 'steven' &&
+      !searchParams.has('transitionPreview')
+    ) {
+      searchParams.set('transitionPreview', 'steven');
+    }
+    if (transitionLabActive && !url.search && !searchParams.has('transitionLab')) {
+      searchParams.set('transitionLab', '1');
+    }
+    const searchQuery = searchParams.toString();
+    const search = searchQuery ? `?${searchQuery}` : '';
     if (nextPath === normalizePath(window.location.pathname) && search === window.location.search && url.hash === window.location.hash) return;
     window.history.pushState({}, '', `${url.pathname}${search}${url.hash}`);
     if (STUDIO_ROUTES[nextPath] && CachedDigitalMarketingPage) {

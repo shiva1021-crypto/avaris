@@ -297,6 +297,9 @@ export async function mountHomeLensScene(
 
   const studioWorld = acquireStudioWorld(webgl, mobile);
   const transitionController = acquireTransitionController(webgl, studioWorld, mobile);
+  if (new URLSearchParams(window.location.search).get('transitionPreview') === 'steven') {
+    transitionController.applyOpticalPreset('steven-reference');
+  }
   let livePortal: LiveStudioPortal | undefined;
   let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
   let latestFrameOut: TransitionFrameOutput | null = null;

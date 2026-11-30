@@ -272,7 +272,11 @@ export default function DigitalMarketingPage({
   const navigateToRoom = useCallback((nextRoom: StudioRoomId) => {
     if (nextRoom === activeRoom.current) return;
     try {
-      window.history.pushState({ room: nextRoom }, '', ROOM_META[nextRoom].path);
+      window.history.pushState(
+        { room: nextRoom },
+        '',
+        `${ROOM_META[nextRoom].path}${window.location.search}`,
+      );
     } catch {
       // Ignore history restriction if running in a sandboxed context.
     }
@@ -282,7 +286,11 @@ export default function DigitalMarketingPage({
   useEffect(() => {
     document.title = ROOM_META[initialRoom].pageTitle;
     try {
-      window.history.replaceState({ room: initialRoom }, '', window.location.pathname);
+      window.history.replaceState(
+        { room: initialRoom },
+        '',
+        `${window.location.pathname}${window.location.search}`,
+      );
     } catch {
       // Ignore history restriction.
     }
