@@ -218,6 +218,10 @@ export class TransitionController {
     return this.opticalRuntime.getConfig();
   }
 
+  getOpticalUniformState() {
+    return this.opticalRuntime.getLastUniformState();
+  }
+
   setOpticalConfig(config: OpticalTransitionConfig) {
     this.opticalRuntime.setConfig(config);
     if (this.state === 'IDLE' || this.state === 'DESTINATION') {
@@ -819,7 +823,7 @@ export class TransitionController {
       this.scrubProgress = null;
       return;
     }
-    const clamped = Math.max(0, Math.min(0.995, progress));
+    const clamped = Math.max(0, Math.min(1.0, progress));
     this.scrubProgress = clamped;
     this.paused = true;
     this.progress = clamped;

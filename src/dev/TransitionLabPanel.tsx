@@ -4,11 +4,15 @@ import {
   OPTICAL_PARAMETER_RANGES,
   OPTICAL_PRESETS,
   sanitizeOpticalConfig,
+  type AnamorphicWarpConfig,
+  type DistortionScope,
+  type GravitationalWaveConfig,
   type LiquidGlassConfig,
   type OpticalEasingName,
   type OpticalPresetId,
   type OpticalQualityMode,
   type OpticalTransitionConfig,
+  type PrismaticDispersionConfig,
   type SpatialCompressionConfig,
 } from '../transitions/opticalConfig';
 import type { TransitionLabDiagnostics } from '../transitions/types';
@@ -20,6 +24,18 @@ const DESTINATIONS = [
   { label: 'Weddings & Events', path: '/weddings-events/' },
   { label: 'Our Work', path: '/work/' },
 ] as const;
+
+const PRESET_LIST: Array<{ id: OpticalPresetId; label: string }> = [
+  { id: 'clean-baseline', label: 'Clean Baseline' },
+  { id: 'liquid-glass', label: 'Liquid Glass' },
+  { id: 'spatial-warp', label: 'Spatial Warp' },
+  { id: 'optical-fusion', label: 'Optical Fusion' },
+  { id: 'gravity-wave', label: 'Gravity Wave' },
+  { id: 'prismatic-optics', label: 'Prismatic Optics' },
+  { id: 'anamorphic-cinema', label: 'Anamorphic Cinema' },
+  { id: 'liquid-singularity', label: 'Liquid Singularity' },
+  { id: 'full-frame-optical-warp', label: 'Full-Frame Warp' },
+];
 
 const EASING_OPTIONS: OpticalEasingName[] = [
   'linear',
@@ -48,7 +64,7 @@ function LabSlider({ label, value, min, max, step, suffix = '', onChange }: Slid
       <div className="transition-lab-row-top">
         <span>{label}</span>
         <span className="transition-lab-row-val">
-          {value.toFixed(step >= 0.1 ? 1 : 2)}
+          {value.toFixed(step >= 1 ? 0 : step >= 0.1 ? 1 : 2)}
           {suffix}
         </span>
       </div>
@@ -62,6 +78,73 @@ function LabSlider({ label, value, min, max, step, suffix = '', onChange }: Slid
         onChange={e => onChange(parseFloat(e.target.value))}
       />
     </label>
+  );
+}
+
+interface TimingFields {
+  startProgress: number;
+  peakProgress: number;
+  endProgress: number;
+  attackEasing: OpticalEasingName;
+  decayEasing: OpticalEasingName;
+}
+
+function TimingControls({
+  timing,
+  ranges,
+  onChange,
+}: {
+  timing: TimingFields;
+  ranges: {
+    startProgress: { min: number; max: number; step: number };
+    peakProgress: { min: number; max: number; step: number };
+    endProgress: { min: number; max: number; step: number };
+  };
+  onChange: (patch: Partial<TimingFields>) => void;
+}) {
+  return (
+    <>
+      <LabSlider
+        label="Start Progress"
+        value={timing.startProgress}
+        {...ranges.startProgress}
+        onChange={v => onChange({ startProgress: v })}
+      />
+      <LabSlider
+        label="Peak Progress"
+        value={timing.peakProgress}
+        {...ranges.peakProgress}
+        onChange={v => onChange({ peakProgress: v })}
+      />
+      <LabSlider
+        label="End Progress"
+        value={timing.endProgress}
+        {...ranges.endProgress}
+        onChange={v => onChange({ endProgress: v })}
+      />
+      <div className="transition-lab-inline">
+        <span>Attack</span>
+        <select
+          className="transition-lab-select"
+          value={timing.attackEasing}
+          onChange={e => onChange({ attackEasing: e.target.value as OpticalEasingName })}
+        >
+          {EASING_OPTIONS.map(eq => (
+            <option key={eq} value={eq}>{eq}</option>
+          ))}
+        </select>
+        <span>Decay</span>
+        <select
+          className="transition-lab-select"
+          value={timing.decayEasing}
+          onChange={e => onChange({ decayEasing: e.target.value as OpticalEasingName })}
+        >
+          {EASING_OPTIONS.map(eq => (
+            <option key={eq} value={eq}>{eq}</option>
+          ))}
+        </select>
+      </div>
+    </>
   );
 }
 
@@ -83,8 +166,7 @@ export default function TransitionLabPanel({
   const [fps, setFps] = useState<number>(0);
   const [frameMs, setFrameMs] = useState<number>(0);
   const [scrubSlider, setScrubSlider] = useState<number>(0);
-  const [showGlassTiming, setShowGlassTiming] = useState(false);
-  const [showWarpTiming, setShowWarpTiming] = useState(false);
+  const [openTiming, setOpenTiming] = useState<Record<string, boolean>>({});
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [notice, setNotice] = useState<string>('');
@@ -94,6 +176,9 @@ export default function TransitionLabPanel({
     path: string;
     scrub?: number;
   } | null>(null);
+
+  const toggleTiming = (key: string) =>
+    setOpenTiming(prev => ({ ...prev, [key]: !prev[key] }));
 
   const pushConfig = useCallback((next: OpticalTransitionConfig) => {
     setConfig(next);
@@ -107,7 +192,6 @@ export default function TransitionLabPanel({
     }, 2200);
   }, []);
 
-  // Poll live telemetry + measured RAF FPS and process deferred home-return actions cleanly.
   useEffect(() => {
     let raf = 0;
     let lastNow = performance.now();
@@ -153,6 +237,10 @@ export default function TransitionLabPanel({
         accumMs = 0;
         lastStatUpdate = now;
         setDiag(nextDiag);
+        const remoteCfg = dev?.getOpticalConfig?.();
+        if (remoteCfg) {
+          setConfig(curr => (curr.presetId !== remoteCfg.presetId || curr.scope !== remoteCfg.scope ? cloneOpticalConfig(remoteCfg) : curr));
+        }
         if (nextDiag && nextDiag.state !== 'IDLE') {
           setScrubSlider(nextDiag.progress);
         } else if (nextDiag?.state === 'IDLE') {
@@ -166,7 +254,6 @@ export default function TransitionLabPanel({
     return () => cancelAnimationFrame(raf);
   }, [duration, pathname, speed]);
 
-  // Keyboard shortcut: 'H' toggles lab visibility for unobstructed visual inspection.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -204,7 +291,6 @@ export default function TransitionLabPanel({
       dev.scrubTransition?.(null);
       return;
     }
-    // Currently at destination: cleanly return to home using persistent renderer & replay.
     dev.cancelTransition?.();
     pendingActionRef.current = { type: 'play', path: targetPath };
     navigate('/');
@@ -267,21 +353,16 @@ export default function TransitionLabPanel({
     dev.scrubTransition?.(nextProgress);
   };
 
-  const updateGlass = (patch: Partial<LiquidGlassConfig>) => {
-    pushConfig({
-      ...config,
-      presetId: 'custom',
-      liquidGlass: { ...config.liquidGlass, ...patch },
-    });
-  };
-
-  const updateWarp = (patch: Partial<SpatialCompressionConfig>) => {
-    pushConfig({
-      ...config,
-      presetId: 'custom',
-      spatialCompression: { ...config.spatialCompression, ...patch },
-    });
-  };
+  const updateGlass = (patch: Partial<LiquidGlassConfig>) =>
+    pushConfig({ ...config, presetId: 'custom', liquidGlass: { ...config.liquidGlass, ...patch } });
+  const updateWarp = (patch: Partial<SpatialCompressionConfig>) =>
+    pushConfig({ ...config, presetId: 'custom', spatialCompression: { ...config.spatialCompression, ...patch } });
+  const updateWave = (patch: Partial<GravitationalWaveConfig>) =>
+    pushConfig({ ...config, presetId: 'custom', gravitationalWave: { ...config.gravitationalWave, ...patch } });
+  const updateDispersion = (patch: Partial<PrismaticDispersionConfig>) =>
+    pushConfig({ ...config, presetId: 'custom', prismaticDispersion: { ...config.prismaticDispersion, ...patch } });
+  const updateAnamorphic = (patch: Partial<AnamorphicWarpConfig>) =>
+    pushConfig({ ...config, presetId: 'custom', anamorphicWarp: { ...config.anamorphicWarp, ...patch } });
 
   const handleCopyJson = async () => {
     const text = JSON.stringify(config, null, 2);
@@ -298,8 +379,7 @@ export default function TransitionLabPanel({
   const handleApplyImport = () => {
     try {
       const parsed = JSON.parse(importText) as Partial<OpticalTransitionConfig>;
-      const sanitized = sanitizeOpticalConfig(parsed);
-      pushConfig(sanitized);
+      pushConfig(sanitizeOpticalConfig(parsed));
       setImportOpen(false);
       showNotice('Imported settings JSON');
     } catch {
@@ -309,11 +389,7 @@ export default function TransitionLabPanel({
 
   if (hidden) {
     return (
-      <button
-        type="button"
-        className="transition-lab-show-btn"
-        onClick={() => setHidden(false)}
-      >
+      <button type="button" className="transition-lab-show-btn" onClick={() => setHidden(false)}>
         Show Shader Lab (H)
       </button>
     );
@@ -323,20 +399,15 @@ export default function TransitionLabPanel({
   const env = diag?.opticalEnvelope;
 
   return (
-    <aside className="transition-lab-panel" aria-label="MYBI Phase 4A Optical Shader Laboratory">
+    <aside className="transition-lab-panel" aria-label="MYBI Phase 4B Optical Shader Laboratory">
       <div className="transition-lab-header">
         <div className="transition-lab-title-group">
-          <h2 className="transition-lab-title">Optical Shader Lab · 4A</h2>
+          <h2 className="transition-lab-title">Optical Shader Lab · 4B</h2>
           <span className="transition-lab-subtitle">
-            {diag?.state ?? 'IDLE'} · {config.presetId}
+            {diag?.state ?? 'IDLE'} · {config.presetId} · {config.scope}
           </span>
         </div>
-        <button
-          type="button"
-          className="transition-lab-btn"
-          onClick={() => setHidden(true)}
-          title="Hide panel (H)"
-        >
+        <button type="button" className="transition-lab-btn" onClick={() => setHidden(true)} title="Hide panel (H)">
           Hide (H)
         </button>
       </div>
@@ -350,7 +421,7 @@ export default function TransitionLabPanel({
           <div className="transition-lab-stat">
             <span className="transition-lab-stat-label">GPU ms</span>
             <span className="transition-lab-stat-val">
-              {gpuMs !== null && gpuMs !== undefined ? `${gpuMs.toFixed(2)}` : 'n/a'}
+              {gpuMs !== null && gpuMs !== undefined ? gpuMs.toFixed(2) : 'n/a'}
             </span>
           </div>
           <div className="transition-lab-stat">
@@ -365,10 +436,10 @@ export default function TransitionLabPanel({
           </div>
         </div>
 
-        {/* Presets */}
+        {/* Presets & Destination */}
         <section className="transition-lab-section">
           <div className="transition-lab-section-head">
-            <span className="transition-lab-section-title">Experimental Presets</span>
+            <span className="transition-lab-section-title">Presets & Target</span>
             <select
               className="transition-lab-select"
               value={targetPath}
@@ -376,37 +447,29 @@ export default function TransitionLabPanel({
               aria-label="Target destination"
             >
               {DESTINATIONS.map(d => (
-                <option key={d.path} value={d.path}>
-                  {d.label}
-                </option>
+                <option key={d.path} value={d.path}>{d.label}</option>
               ))}
             </select>
           </div>
           <div className="transition-lab-btn-row">
-            {(['clean-baseline', 'liquid-glass', 'spatial-warp', 'optical-fusion'] as OpticalPresetId[]).map(id => (
+            {PRESET_LIST.map(p => (
               <button
-                key={id}
+                key={p.id}
                 type="button"
-                className={`transition-lab-btn ${config.presetId === id ? 'is-active' : ''}`}
-                onClick={() => handleSelectPreset(id)}
+                className={`transition-lab-btn ${config.presetId === p.id ? 'is-active' : ''}`}
+                onClick={() => handleSelectPreset(p.id)}
               >
-                {id === 'clean-baseline'
-                  ? 'Clean Baseline'
-                  : id === 'liquid-glass'
-                    ? 'Liquid Glass'
-                    : id === 'spatial-warp'
-                      ? 'Spatial Warp'
-                      : 'Optical Fusion'}
+                {p.label}
               </button>
             ))}
           </div>
         </section>
 
-        {/* Playback & Timeline */}
+        {/* Transport & Timeline (0%..100% including exact arrival frame) */}
         <section className="transition-lab-section">
           <div className="transition-lab-section-head">
             <span className="transition-lab-section-title">Transport & Timeline</span>
-            <span className="transition-lab-row-val">{Math.round(scrubSlider * 100)}%</span>
+            <span className="transition-lab-row-val">{(scrubSlider * 100).toFixed(1)}%</span>
           </div>
           <div className="transition-lab-btn-row">
             <button type="button" className="transition-lab-btn is-primary" onClick={handlePlay}>
@@ -438,10 +501,10 @@ export default function TransitionLabPanel({
             </button>
           </div>
           <LabSlider
-            label="Scrub Progress (0% - 100%)"
+            label="Scrub Progress (0% - 100% Arrival)"
             value={scrubSlider * 100}
             min={0}
-            max={99.5}
+            max={100}
             step={0.5}
             suffix="%"
             onChange={v => handleScrub(v / 100)}
@@ -472,22 +535,35 @@ export default function TransitionLabPanel({
           />
         </section>
 
-        {/* Master & Render Quality */}
+        {/* Distortion Scope, Master & Quality */}
         <section className="transition-lab-section">
           <div className="transition-lab-inline">
-            <span className="transition-lab-section-title">Master & Quality</span>
-            <select
-              className="transition-lab-select"
-              value={config.quality}
-              onChange={e => pushConfig({ ...config, presetId: 'custom', quality: e.target.value as OpticalQualityMode })}
-              aria-label="Optical render quality"
-            >
-              {QUALITY_OPTIONS.map(q => (
-                <option key={q} value={q}>
-                  {q}
-                </option>
-              ))}
-            </select>
+            <span className="transition-lab-section-title">Scope & Quality</span>
+            <div className="transition-lab-btn-row">
+              <select
+                className="transition-lab-select"
+                value={config.scope}
+                onChange={e =>
+                  pushConfig({ ...config, presetId: 'custom', scope: e.target.value as DistortionScope })
+                }
+                aria-label="Distortion scope"
+              >
+                <option value="destination-only">Destination Only</option>
+                <option value="full-frame">Full Frame</option>
+              </select>
+              <select
+                className="transition-lab-select"
+                value={config.quality}
+                onChange={e =>
+                  pushConfig({ ...config, presetId: 'custom', quality: e.target.value as OpticalQualityMode })
+                }
+                aria-label="Optical render quality"
+              >
+                {QUALITY_OPTIONS.map(q => (
+                  <option key={q} value={q}>{q}</option>
+                ))}
+              </select>
+            </div>
           </div>
           <LabSlider
             label="Master Intensity"
@@ -497,7 +573,7 @@ export default function TransitionLabPanel({
           />
         </section>
 
-        {/* Effect A — Liquid Glass Refraction */}
+        {/* Effect A — Liquid Glass */}
         <section className="transition-lab-section">
           <div className="transition-lab-section-head">
             <label className="transition-lab-checkbox">
@@ -508,94 +584,17 @@ export default function TransitionLabPanel({
               />
               <span className="transition-lab-section-title">A · Liquid Glass Refraction</span>
             </label>
-            <button
-              type="button"
-              className="transition-lab-btn"
-              onClick={() => setShowGlassTiming(v => !v)}
-            >
+            <button type="button" className="transition-lab-btn" onClick={() => toggleTiming('glass')}>
               Timing
             </button>
           </div>
-          <LabSlider
-            label="Intensity"
-            value={config.liquidGlass.intensity}
-            {...OPTICAL_PARAMETER_RANGES.glass.intensity}
-            onChange={v => updateGlass({ intensity: v })}
-          />
-          <LabSlider
-            label="Curvature"
-            value={config.liquidGlass.curvature}
-            {...OPTICAL_PARAMETER_RANGES.glass.curvature}
-            onChange={v => updateGlass({ curvature: v })}
-          />
-          <LabSlider
-            label="Distortion Radius"
-            value={config.liquidGlass.radius}
-            {...OPTICAL_PARAMETER_RANGES.glass.radius}
-            onChange={v => updateGlass({ radius: v })}
-          />
-          <LabSlider
-            label="Falloff"
-            value={config.liquidGlass.falloff}
-            {...OPTICAL_PARAMETER_RANGES.glass.falloff}
-            onChange={v => updateGlass({ falloff: v })}
-          />
-          <LabSlider
-            label="Movement Speed"
-            value={config.liquidGlass.movementSpeed}
-            {...OPTICAL_PARAMETER_RANGES.glass.movementSpeed}
-            onChange={v => updateGlass({ movementSpeed: v })}
-          />
-          <LabSlider
-            label="Center Focal Protection"
-            value={config.liquidGlass.centerProtection}
-            {...OPTICAL_PARAMETER_RANGES.glass.centerProtection}
-            onChange={v => updateGlass({ centerProtection: v })}
-          />
-          {showGlassTiming && (
-            <>
-              <LabSlider
-                label="Start Progress"
-                value={config.liquidGlass.startProgress}
-                {...OPTICAL_PARAMETER_RANGES.glass.startProgress}
-                onChange={v => updateGlass({ startProgress: v })}
-              />
-              <LabSlider
-                label="Peak Progress"
-                value={config.liquidGlass.peakProgress}
-                {...OPTICAL_PARAMETER_RANGES.glass.peakProgress}
-                onChange={v => updateGlass({ peakProgress: v })}
-              />
-              <LabSlider
-                label="End Progress"
-                value={config.liquidGlass.endProgress}
-                {...OPTICAL_PARAMETER_RANGES.glass.endProgress}
-                onChange={v => updateGlass({ endProgress: v })}
-              />
-              <div className="transition-lab-inline">
-                <span>Attack</span>
-                <select
-                  className="transition-lab-select"
-                  value={config.liquidGlass.attackEasing}
-                  onChange={e => updateGlass({ attackEasing: e.target.value as OpticalEasingName })}
-                >
-                  {EASING_OPTIONS.map(eq => (
-                    <option key={eq} value={eq}>{eq}</option>
-                  ))}
-                </select>
-                <span>Decay</span>
-                <select
-                  className="transition-lab-select"
-                  value={config.liquidGlass.decayEasing}
-                  onChange={e => updateGlass({ decayEasing: e.target.value as OpticalEasingName })}
-                >
-                  {EASING_OPTIONS.map(eq => (
-                    <option key={eq} value={eq}>{eq}</option>
-                  ))}
-                </select>
-              </div>
-            </>
-          )}
+          <LabSlider label="Intensity" value={config.liquidGlass.intensity} {...OPTICAL_PARAMETER_RANGES.glass.intensity} onChange={v => updateGlass({ intensity: v })} />
+          <LabSlider label="Curvature" value={config.liquidGlass.curvature} {...OPTICAL_PARAMETER_RANGES.glass.curvature} onChange={v => updateGlass({ curvature: v })} />
+          <LabSlider label="Distortion Radius" value={config.liquidGlass.radius} {...OPTICAL_PARAMETER_RANGES.glass.radius} onChange={v => updateGlass({ radius: v })} />
+          <LabSlider label="Falloff" value={config.liquidGlass.falloff} {...OPTICAL_PARAMETER_RANGES.glass.falloff} onChange={v => updateGlass({ falloff: v })} />
+          <LabSlider label="Movement Speed" value={config.liquidGlass.movementSpeed} {...OPTICAL_PARAMETER_RANGES.glass.movementSpeed} onChange={v => updateGlass({ movementSpeed: v })} />
+          <LabSlider label="Center Protection" value={config.liquidGlass.centerProtection} {...OPTICAL_PARAMETER_RANGES.glass.centerProtection} onChange={v => updateGlass({ centerProtection: v })} />
+          {openTiming.glass && <TimingControls timing={config.liquidGlass} ranges={OPTICAL_PARAMETER_RANGES.glass} onChange={updateGlass} />}
         </section>
 
         {/* Effect B — Spatial Compression */}
@@ -609,108 +608,109 @@ export default function TransitionLabPanel({
               />
               <span className="transition-lab-section-title">B · Spatial Compression</span>
             </label>
-            <button
-              type="button"
-              className="transition-lab-btn"
-              onClick={() => setShowWarpTiming(v => !v)}
-            >
+            <button type="button" className="transition-lab-btn" onClick={() => toggleTiming('warp')}>
               Timing
             </button>
           </div>
-          <LabSlider
-            label="Intensity"
-            value={config.spatialCompression.intensity}
-            {...OPTICAL_PARAMETER_RANGES.warp.intensity}
-            onChange={v => updateWarp({ intensity: v })}
-          />
-          <LabSlider
-            label="Radial Compression"
-            value={config.spatialCompression.radialCompression}
-            {...OPTICAL_PARAMETER_RANGES.warp.radialCompression}
-            onChange={v => updateWarp({ radialCompression: v })}
-          />
-          <LabSlider
-            label="Peripheral Stretch"
-            value={config.spatialCompression.peripheralStretch}
-            {...OPTICAL_PARAMETER_RANGES.warp.peripheralStretch}
-            onChange={v => updateWarp({ peripheralStretch: v })}
-          />
-          <LabSlider
-            label="Distortion Radius"
-            value={config.spatialCompression.radius}
-            {...OPTICAL_PARAMETER_RANGES.warp.radius}
-            onChange={v => updateWarp({ radius: v })}
-          />
-          <LabSlider
-            label="Central Sharpness"
-            value={config.spatialCompression.centralSharpness}
-            {...OPTICAL_PARAMETER_RANGES.warp.centralSharpness}
-            onChange={v => updateWarp({ centralSharpness: v })}
-          />
-          <LabSlider
-            label="Falloff"
-            value={config.spatialCompression.falloff}
-            {...OPTICAL_PARAMETER_RANGES.warp.falloff}
-            onChange={v => updateWarp({ falloff: v })}
-          />
-          <LabSlider
-            label="Velocity Influence"
-            value={config.spatialCompression.velocityInfluence}
-            {...OPTICAL_PARAMETER_RANGES.warp.velocityInfluence}
-            onChange={v => updateWarp({ velocityInfluence: v })}
-          />
-          {showWarpTiming && (
-            <>
-              <LabSlider
-                label="Start Progress"
-                value={config.spatialCompression.startProgress}
-                {...OPTICAL_PARAMETER_RANGES.warp.startProgress}
-                onChange={v => updateWarp({ startProgress: v })}
-              />
-              <LabSlider
-                label="Peak Progress"
-                value={config.spatialCompression.peakProgress}
-                {...OPTICAL_PARAMETER_RANGES.warp.peakProgress}
-                onChange={v => updateWarp({ peakProgress: v })}
-              />
-              <LabSlider
-                label="End Progress"
-                value={config.spatialCompression.endProgress}
-                {...OPTICAL_PARAMETER_RANGES.warp.endProgress}
-                onChange={v => updateWarp({ endProgress: v })}
-              />
-              <div className="transition-lab-inline">
-                <span>Attack</span>
-                <select
-                  className="transition-lab-select"
-                  value={config.spatialCompression.attackEasing}
-                  onChange={e => updateWarp({ attackEasing: e.target.value as OpticalEasingName })}
-                >
-                  {EASING_OPTIONS.map(eq => (
-                    <option key={eq} value={eq}>{eq}</option>
-                  ))}
-                </select>
-                <span>Decay</span>
-                <select
-                  className="transition-lab-select"
-                  value={config.spatialCompression.decayEasing}
-                  onChange={e => updateWarp({ decayEasing: e.target.value as OpticalEasingName })}
-                >
-                  {EASING_OPTIONS.map(eq => (
-                    <option key={eq} value={eq}>{eq}</option>
-                  ))}
-                </select>
-              </div>
-            </>
-          )}
+          <LabSlider label="Intensity" value={config.spatialCompression.intensity} {...OPTICAL_PARAMETER_RANGES.warp.intensity} onChange={v => updateWarp({ intensity: v })} />
+          <LabSlider label="Radial Compression" value={config.spatialCompression.radialCompression} {...OPTICAL_PARAMETER_RANGES.warp.radialCompression} onChange={v => updateWarp({ radialCompression: v })} />
+          <LabSlider label="Peripheral Stretch" value={config.spatialCompression.peripheralStretch} {...OPTICAL_PARAMETER_RANGES.warp.peripheralStretch} onChange={v => updateWarp({ peripheralStretch: v })} />
+          <LabSlider label="Distortion Radius" value={config.spatialCompression.radius} {...OPTICAL_PARAMETER_RANGES.warp.radius} onChange={v => updateWarp({ radius: v })} />
+          <LabSlider label="Central Sharpness" value={config.spatialCompression.centralSharpness} {...OPTICAL_PARAMETER_RANGES.warp.centralSharpness} onChange={v => updateWarp({ centralSharpness: v })} />
+          <LabSlider label="Falloff" value={config.spatialCompression.falloff} {...OPTICAL_PARAMETER_RANGES.warp.falloff} onChange={v => updateWarp({ falloff: v })} />
+          <LabSlider label="Velocity Influence" value={config.spatialCompression.velocityInfluence} {...OPTICAL_PARAMETER_RANGES.warp.velocityInfluence} onChange={v => updateWarp({ velocityInfluence: v })} />
+          {openTiming.warp && <TimingControls timing={config.spatialCompression} ranges={OPTICAL_PARAMETER_RANGES.warp} onChange={updateWarp} />}
         </section>
 
-        {/* JSON Export / Import */}
+        {/* Effect C — Gravitational Optical Wave */}
         <section className="transition-lab-section">
           <div className="transition-lab-section-head">
-            <span className="transition-lab-section-title">Preset JSON & Envelopes</span>
+            <label className="transition-lab-checkbox">
+              <input
+                type="checkbox"
+                checked={config.gravitationalWave.enabled}
+                onChange={e => updateWave({ enabled: e.target.checked })}
+              />
+              <span className="transition-lab-section-title">C · Gravitational Optical Wave</span>
+            </label>
+            <button type="button" className="transition-lab-btn" onClick={() => toggleTiming('wave')}>
+              Timing
+            </button>
+          </div>
+          <LabSlider label="Intensity" value={config.gravitationalWave.intensity} {...OPTICAL_PARAMETER_RANGES.wave.intensity} onChange={v => updateWave({ intensity: v })} />
+          <LabSlider label="Wave Amplitude" value={config.gravitationalWave.amplitude} {...OPTICAL_PARAMETER_RANGES.wave.amplitude} onChange={v => updateWave({ amplitude: v })} />
+          <LabSlider label="Frequency" value={config.gravitationalWave.frequency} {...OPTICAL_PARAMETER_RANGES.wave.frequency} onChange={v => updateWave({ frequency: v })} />
+          <LabSlider label="Propagation Speed" value={config.gravitationalWave.speed} {...OPTICAL_PARAMETER_RANGES.wave.speed} onChange={v => updateWave({ speed: v })} />
+          <LabSlider label="Wave Width" value={config.gravitationalWave.width} {...OPTICAL_PARAMETER_RANGES.wave.width} onChange={v => updateWave({ width: v })} />
+          <LabSlider label="Radius" value={config.gravitationalWave.radius} {...OPTICAL_PARAMETER_RANGES.wave.radius} onChange={v => updateWave({ radius: v })} />
+          <LabSlider label="Falloff" value={config.gravitationalWave.falloff} {...OPTICAL_PARAMETER_RANGES.wave.falloff} onChange={v => updateWave({ falloff: v })} />
+          <div className="transition-lab-inline">
+            <span>Direction</span>
+            <select
+              className="transition-lab-select"
+              value={config.gravitationalWave.direction}
+              onChange={e => updateWave({ direction: e.target.value as 'outward' | 'inward' })}
+            >
+              <option value="outward">Outward</option>
+              <option value="inward">Inward</option>
+            </select>
+          </div>
+          {openTiming.wave && <TimingControls timing={config.gravitationalWave} ranges={OPTICAL_PARAMETER_RANGES.wave} onChange={updateWave} />}
+        </section>
+
+        {/* Effect D — Prismatic Dispersion */}
+        <section className="transition-lab-section">
+          <div className="transition-lab-section-head">
+            <label className="transition-lab-checkbox">
+              <input
+                type="checkbox"
+                checked={config.prismaticDispersion.enabled}
+                onChange={e => updateDispersion({ enabled: e.target.checked })}
+              />
+              <span className="transition-lab-section-title">D · Prismatic Dispersion</span>
+            </label>
+            <button type="button" className="transition-lab-btn" onClick={() => toggleTiming('dispersion')}>
+              Timing
+            </button>
+          </div>
+          <LabSlider label="Dispersion Intensity" value={config.prismaticDispersion.intensity} {...OPTICAL_PARAMETER_RANGES.dispersion.intensity} onChange={v => updateDispersion({ intensity: v })} />
+          <LabSlider label="Radial Falloff" value={config.prismaticDispersion.radialFalloff} {...OPTICAL_PARAMETER_RANGES.dispersion.radialFalloff} onChange={v => updateDispersion({ radialFalloff: v })} />
+          <LabSlider label="Channel Separation" value={config.prismaticDispersion.channelSeparation} {...OPTICAL_PARAMETER_RANGES.dispersion.channelSeparation} onChange={v => updateDispersion({ channelSeparation: v })} />
+          <LabSlider label="Central Protection" value={config.prismaticDispersion.centralProtection} {...OPTICAL_PARAMETER_RANGES.dispersion.centralProtection} onChange={v => updateDispersion({ centralProtection: v })} />
+          <LabSlider label="Velocity Influence" value={config.prismaticDispersion.velocityInfluence} {...OPTICAL_PARAMETER_RANGES.dispersion.velocityInfluence} onChange={v => updateDispersion({ velocityInfluence: v })} />
+          {openTiming.dispersion && <TimingControls timing={config.prismaticDispersion} ranges={OPTICAL_PARAMETER_RANGES.dispersion} onChange={updateDispersion} />}
+        </section>
+
+        {/* Effect E — Anamorphic Optical Warp */}
+        <section className="transition-lab-section">
+          <div className="transition-lab-section-head">
+            <label className="transition-lab-checkbox">
+              <input
+                type="checkbox"
+                checked={config.anamorphicWarp.enabled}
+                onChange={e => updateAnamorphic({ enabled: e.target.checked })}
+              />
+              <span className="transition-lab-section-title">E · Anamorphic Optical Warp</span>
+            </label>
+            <button type="button" className="transition-lab-btn" onClick={() => toggleTiming('anamorphic')}>
+              Timing
+            </button>
+          </div>
+          <LabSlider label="Intensity" value={config.anamorphicWarp.intensity} {...OPTICAL_PARAMETER_RANGES.anamorphic.intensity} onChange={v => updateAnamorphic({ intensity: v })} />
+          <LabSlider label="Horizontal Strength" value={config.anamorphicWarp.horizontalStrength} {...OPTICAL_PARAMETER_RANGES.anamorphic.horizontalStrength} onChange={v => updateAnamorphic({ horizontalStrength: v })} />
+          <LabSlider label="Vertical Strength" value={config.anamorphicWarp.verticalStrength} {...OPTICAL_PARAMETER_RANGES.anamorphic.verticalStrength} onChange={v => updateAnamorphic({ verticalStrength: v })} />
+          <LabSlider label="Rotation Angle" value={config.anamorphicWarp.angleDeg} {...OPTICAL_PARAMETER_RANGES.anamorphic.angleDeg} suffix=" deg" onChange={v => updateAnamorphic({ angleDeg: v })} />
+          <LabSlider label="Radius" value={config.anamorphicWarp.radius} {...OPTICAL_PARAMETER_RANGES.anamorphic.radius} onChange={v => updateAnamorphic({ radius: v })} />
+          <LabSlider label="Falloff" value={config.anamorphicWarp.falloff} {...OPTICAL_PARAMETER_RANGES.anamorphic.falloff} onChange={v => updateAnamorphic({ falloff: v })} />
+          {openTiming.anamorphic && <TimingControls timing={config.anamorphicWarp} ranges={OPTICAL_PARAMETER_RANGES.anamorphic} onChange={updateAnamorphic} />}
+        </section>
+
+        {/* Telemetry & JSON */}
+        <section className="transition-lab-section">
+          <div className="transition-lab-section-head">
+            <span className="transition-lab-section-title">Envelopes & JSON</span>
             <span className="transition-lab-row-val">
-              A:{(env?.glassEffective ?? 0).toFixed(2)} · B:{(env?.warpEffective ?? 0).toFixed(2)} · P:{diag?.lastPipelinePassCount ?? 0}
+              A:{(env?.glassEffective ?? 0).toFixed(2)} B:{(env?.warpEffective ?? 0).toFixed(2)} C:{(env?.waveEffective ?? 0).toFixed(2)} D:{(env?.dispersionEffective ?? 0).toFixed(2)} E:{(env?.anamorphicEffective ?? 0).toFixed(2)}
             </span>
           </div>
           <div className="transition-lab-btn-row">

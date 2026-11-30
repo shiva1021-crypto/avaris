@@ -22,6 +22,7 @@ export interface CameraPose {
 export interface ProjectedApertureMetrics {
   projectedCenterNdc: { x: number; y: number };
   projectedCenterUv: { x: number; y: number };
+  projectedRadiusUvY: number;
   apertureCoverage: number;
   allCornersCovered: boolean;
   worldRadius: number;

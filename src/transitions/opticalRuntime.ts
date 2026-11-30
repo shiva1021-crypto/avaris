@@ -25,10 +25,17 @@ export class OpticalPhase4Runtime {
   private overBudgetFrames = 0;
   private underBudgetFrames = 0;
   private lastEnvelope: OpticalEnvelopeSnapshot = {
+    scope: 'destination-only',
     glassEnvelope: 0,
     warpEnvelope: 0,
+    waveEnvelope: 0,
+    dispersionEnvelope: 0,
+    anamorphicEnvelope: 0,
     glassEffective: 0,
     warpEffective: 0,
+    waveEffective: 0,
+    dispersionEffective: 0,
+    anamorphicEffective: 0,
     active: false,
     effectiveQuality: 'bypass',
     velocityFactor: 1,
@@ -49,6 +56,10 @@ export class OpticalPhase4Runtime {
 
   getLastEnvelope(): OpticalEnvelopeSnapshot {
     return { ...this.lastEnvelope };
+  }
+
+  getLastUniformState(): OpticalShaderUniformState {
+    return { ...this.lastUniformState };
   }
 
   getAdaptiveQualityTier(): number {
@@ -76,7 +87,6 @@ export class OpticalPhase4Runtime {
       return 0.5;
     }
 
-    // Auto quality hysteresis: step down smoothly under sustained budget pressure (< 1 ms optical budget guard).
     const measuredFrameMs = gpuMs !== null && gpuMs > 0 ? Math.max(frameMs, gpuMs) : frameMs;
     if (measuredFrameMs > 34) {
       this.overBudgetFrames += 1;
@@ -107,6 +117,7 @@ export class OpticalPhase4Runtime {
       progress,
       projectedLensCenter,
       cameraVelocity,
+      phase = 'APPROACH',
       elapsedTime = 0,
       lastFrameDurationMs = 0,
       gpuFrameMs = null,
@@ -121,66 +132,93 @@ export class OpticalPhase4Runtime {
     );
 
     const master = Math.max(0, this.config.masterIntensity);
-    const { liquidGlass, spatialCompression } = this.config;
+    const {
+      scope,
+      liquidGlass,
+      spatialCompression,
+      gravitationalWave,
+      prismaticDispersion,
+      anamorphicWarp,
+    } = this.config;
 
-    const glassEnvelope =
-      liquidGlass.enabled && master > 0.0001 && qualityTier > 0
+    const env = (cfg: {
+      enabled: boolean;
+      startProgress: number;
+      peakProgress: number;
+      endProgress: number;
+      attackEasing: Parameters<typeof evaluateTemporalEnvelope>[4];
+      decayEasing: Parameters<typeof evaluateTemporalEnvelope>[5];
+    }) =>
+      cfg.enabled && master > 0.0001 && qualityTier > 0
         ? evaluateTemporalEnvelope(
             progress,
-            liquidGlass.startProgress,
-            liquidGlass.peakProgress,
-            liquidGlass.endProgress,
-            liquidGlass.attackEasing,
-            liquidGlass.decayEasing,
+            cfg.startProgress,
+            cfg.peakProgress,
+            cfg.endProgress,
+            cfg.attackEasing,
+            cfg.decayEasing,
           )
         : 0;
 
-    const warpEnvelope =
-      spatialCompression.enabled && master > 0.0001 && qualityTier > 0
-        ? evaluateTemporalEnvelope(
-            progress,
-            spatialCompression.startProgress,
-            spatialCompression.peakProgress,
-            spatialCompression.endProgress,
-            spatialCompression.attackEasing,
-            spatialCompression.decayEasing,
-          )
-        : 0;
+    const glassEnvelope = env(liquidGlass);
+    const warpEnvelope = env(spatialCompression);
+    const waveEnvelope = env(gravitationalWave);
+    const dispersionEnvelope = env(prismaticDispersion);
+    const anamorphicEnvelope = env(anamorphicWarp);
 
-    // Velocity-driven scaling for Spatial Compression: keeps paused scrubs inspectable cleanly
-    // while boosting response naturally with forward lens approach speed.
-    const normalizedVelocity = Math.min(1.6, Math.max(0, cameraVelocity) / 4.5);
-    const velInfluence = Math.max(0, spatialCompression.velocityInfluence);
-    const velocityFactor =
-      cameraVelocity <= 0.0001
-        ? 1.0
-        : Math.max(0.35, (1.0 - Math.min(0.65, velInfluence * 0.5)) + normalizedVelocity * velInfluence * 0.85);
+    const computeVelFactor = (influence: number) => {
+      const normalizedVelocity = Math.min(1.6, Math.max(0, cameraVelocity) / 4.5);
+      const inf = Math.max(0, influence);
+      if (cameraVelocity <= 0.0001) return 1.0;
+      return Math.max(0.35, 1.0 - Math.min(0.65, inf * 0.5) + normalizedVelocity * inf * 0.85);
+    };
+
+    const warpVelFactor = computeVelFactor(spatialCompression.velocityInfluence);
+    const dispVelFactor = computeVelFactor(prismaticDispersion.velocityInfluence);
 
     const glassEffective = glassEnvelope * liquidGlass.intensity * master;
-    const warpEffective = warpEnvelope * spatialCompression.intensity * master * velocityFactor;
+    const warpEffective = warpEnvelope * spatialCompression.intensity * master * warpVelFactor;
+    const waveEffective = waveEnvelope * gravitationalWave.intensity * master;
+    const dispersionEffective = dispersionEnvelope * prismaticDispersion.intensity * master * dispVelFactor;
+    const anamorphicEffective = anamorphicEnvelope * anamorphicWarp.intensity * master;
 
-    const active = qualityTier > 0 && (glassEffective > 0.0001 || warpEffective > 0.0001);
+    const active =
+      qualityTier > 0 &&
+      (glassEffective > 0.0001 ||
+        warpEffective > 0.0001 ||
+        waveEffective > 0.0001 ||
+        dispersionEffective > 0.0001 ||
+        anamorphicEffective > 0.0001);
 
     this.lastEnvelope = {
+      scope,
       glassEnvelope,
       warpEnvelope,
+      waveEnvelope,
+      dispersionEnvelope,
+      anamorphicEnvelope,
       glassEffective,
       warpEffective,
+      waveEffective,
+      dispersionEffective,
+      anamorphicEffective,
       active,
       effectiveQuality: qualityTier >= 0.75 ? 'high' : qualityTier >= 0.25 ? 'medium' : 'bypass',
-      velocityFactor,
+      velocityFactor: warpVelFactor,
     };
 
     if (!active) {
-      Object.assign(this.lastUniformState, ZERO_OPTICAL_UNIFORM_STATE);
+      Object.assign(this.lastUniformState, ZERO_OPTICAL_UNIFORM_STATE, { scope });
       pipeline?.setOpticalState(ZERO_OPTICAL_UNIFORM_STATE);
       return this.lastUniformState;
     }
 
     this.lastUniformState.active = true;
+    this.lastUniformState.scope = scope;
     this.lastUniformState.qualityTier = qualityTier;
     this.lastUniformState.center = [projectedLensCenter.x, projectedLensCenter.y];
     this.lastUniformState.time = elapsedTime;
+    this.lastUniformState.progress = progress;
 
     this.lastUniformState.glassEffective = glassEffective;
     this.lastUniformState.glassCurvature = liquidGlass.curvature;
@@ -196,7 +234,35 @@ export class OpticalPhase4Runtime {
     this.lastUniformState.warpCentralSharpness = spatialCompression.centralSharpness;
     this.lastUniformState.warpFalloff = spatialCompression.falloff;
 
-    pipeline?.setOpticalState(this.lastUniformState);
+    this.lastUniformState.waveEffective = waveEffective;
+    this.lastUniformState.waveAmplitude = gravitationalWave.amplitude;
+    this.lastUniformState.waveFrequency = gravitationalWave.frequency;
+    this.lastUniformState.waveSpeed = gravitationalWave.speed;
+    this.lastUniformState.waveWidth = gravitationalWave.width;
+    this.lastUniformState.waveRadius = gravitationalWave.radius;
+    this.lastUniformState.waveFalloff = gravitationalWave.falloff;
+    this.lastUniformState.waveDirection = gravitationalWave.direction === 'inward' ? -1 : 1;
+
+    this.lastUniformState.dispersionEffective = dispersionEffective;
+    this.lastUniformState.dispersionRadialFalloff = prismaticDispersion.radialFalloff;
+    this.lastUniformState.dispersionChannelSeparation = prismaticDispersion.channelSeparation;
+    this.lastUniformState.dispersionCentralProtection = prismaticDispersion.centralProtection;
+
+    this.lastUniformState.anamorphicEffective = anamorphicEffective;
+    this.lastUniformState.anamorphicHorizontal = anamorphicWarp.horizontalStrength;
+    this.lastUniformState.anamorphicVertical = anamorphicWarp.verticalStrength;
+    this.lastUniformState.anamorphicAngleRad = (anamorphicWarp.angleDeg * Math.PI) / 180;
+    this.lastUniformState.anamorphicRadius = anamorphicWarp.radius;
+    this.lastUniformState.anamorphicFalloff = anamorphicWarp.falloff;
+
+    // Avoid double distortion: in Full Frame during APPROACH (when home scene runs the unified full-frame pass),
+    // keep RenderPipeline's destination buffer undistorted; carry into fullscreen pipeline at CROSSOVER/SETTLING.
+    if (scope === 'full-frame' && phase === 'APPROACH') {
+      pipeline?.setOpticalState(ZERO_OPTICAL_UNIFORM_STATE);
+    } else {
+      pipeline?.setOpticalState(this.lastUniformState);
+    }
+
     return this.lastUniformState;
   }
 
@@ -205,11 +271,17 @@ export class OpticalPhase4Runtime {
       ...this.lastEnvelope,
       glassEnvelope: 0,
       warpEnvelope: 0,
+      waveEnvelope: 0,
+      dispersionEnvelope: 0,
+      anamorphicEnvelope: 0,
       glassEffective: 0,
       warpEffective: 0,
+      waveEffective: 0,
+      dispersionEffective: 0,
+      anamorphicEffective: 0,
       active: false,
     };
-    Object.assign(this.lastUniformState, ZERO_OPTICAL_UNIFORM_STATE);
+    Object.assign(this.lastUniformState, ZERO_OPTICAL_UNIFORM_STATE, { scope: this.config.scope });
     pipeline?.setOpticalState(ZERO_OPTICAL_UNIFORM_STATE);
   }
 }

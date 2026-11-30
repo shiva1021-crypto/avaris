@@ -21,8 +21,14 @@ import {
   setDiagnosticPreviewRoom,
 } from '../studioWorld/StudioWorldManager';
 import { createPortalProjectionMaterial } from '../transitions/shaders/portalProjection';
+import {
+  applyOpticalUniformState,
+  createOpticalUniforms,
+  fullFrameCompositeFragmentShader,
+  fullFrameCompositeVertexShader,
+} from '../transitions/shaders/opticalDistortion';
 import type { LensApertureRefs } from '../transitions/LensPortalTransition';
-import { acquireTransitionController } from '../transitions/TransitionController';
+import { acquireTransitionController, type TransitionFrameOutput } from '../transitions/TransitionController';
 import { perfMark, perfMeasure } from '../transitions/perfMarks';
 
 const BASE_EXPOSURE = 1.18;
@@ -306,6 +312,57 @@ export async function mountHomeLensScene(
   const transitionController = acquireTransitionController(webgl, studioWorld, mobile);
   let livePortal: LiveStudioPortal | undefined;
   let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
+  let latestFrameOut: TransitionFrameOutput | null = null;
+
+  // Lazy Full-Frame compositor resources (allocated ONLY if scope === 'full-frame' is enabled).
+  let fullFrameTarget: THREE.WebGLRenderTarget | null = null;
+  let untrackFullFrameTarget: (() => void) | null = null;
+  let fullFramePassScene: THREE.Scene | null = null;
+  let fullFramePassCamera: THREE.OrthographicCamera | null = null;
+  let fullFrameQuadGeometry: THREE.PlaneGeometry | null = null;
+  let fullFrameMaterial: THREE.ShaderMaterial | null = null;
+
+  function ensureFullFrameCompositor(width: number, height: number) {
+    if (!fullFrameTarget) {
+      fullFrameTarget = new THREE.WebGLRenderTarget(width, height, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.HalfFloatType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      fullFrameTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      untrackFullFrameTarget = webgl.trackRenderTarget(fullFrameTarget);
+
+      fullFramePassScene = new THREE.Scene();
+      fullFramePassCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      fullFrameQuadGeometry = new THREE.PlaneGeometry(2, 2);
+      fullFrameMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uHomeFrame: { value: null },
+          uDestinationFrame: { value: null },
+          uResolution: { value: new THREE.Vector2(width, height) },
+          uExposure: { value: currentExposure },
+          uProjectionAlignment: { value: 0 },
+          uDetailZoom: { value: 0 },
+          uTargetAspect: { value: width / Math.max(1, height) },
+          uApertureScreenRadius: { value: 0.35 },
+          ...createOpticalUniforms(),
+        },
+        vertexShader: fullFrameCompositeVertexShader,
+        fragmentShader: fullFrameCompositeFragmentShader,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: true,
+      });
+      const quad = new THREE.Mesh(fullFrameQuadGeometry, fullFrameMaterial);
+      quad.frustumCulled = false;
+      fullFramePassScene.add(quad);
+    } else if (fullFrameTarget.width !== width || fullFrameTarget.height !== height) {
+      fullFrameTarget.setSize(width, height);
+    }
+  }
   let irisCyclePhase = 0;
   let activeCycleSlot = 0;
   let lastCycleBucket = 0;
@@ -566,7 +623,7 @@ export async function mountHomeLensScene(
 
     // APPROACH or CROSSOVER: render ONLY the single authoritative destination target (no livePortal duplicate pass).
     const preDiag = transitionController.getDiagnostics();
-    const roughU = Math.min(0.95, preDiag.progress || (preDiag.elapsedTransitionTime / transitionController.getDuration()));
+    const roughU = Math.min(1, preDiag.progress || (preDiag.elapsedTransitionTime / transitionController.getDuration()));
     const roughAlign = Math.max(0, Math.min(1, roughU / 0.24));
     const alignS = roughAlign * roughAlign * (3 - 2 * roughAlign);
     const roughIris = Math.max(0, Math.min(1, roughU / 0.22));
@@ -585,6 +642,7 @@ export async function mountHomeLensScene(
     mixer.update(0);
 
     const frameOut = transitionController.stepHomeTransition(delta, globalElapsed, camera, apertureRefs);
+    latestFrameOut = frameOut;
 
     previewDisc.visible = true;
     previewMaterial.uniforms.previewOpacity.value = 1;
@@ -604,10 +662,78 @@ export async function mountHomeLensScene(
 
   function renderScene(activeRenderer: THREE.WebGLRenderer) {
     if (disposed) return;
-    if (transitionController.getPhase() === 'CROSSOVER') {
+    const phase = transitionController.getPhase();
+    if (phase === 'CROSSOVER') {
       transitionController.renderCrossoverToScreen(lastGlobalElapsed);
       return;
     }
+    if (
+      phase === 'APPROACH' &&
+      (!latestFrameOut || Math.abs(latestFrameOut.progress - transitionController.getDiagnostics().progress) > 0.0005)
+    ) {
+      updateScene(0, lastGlobalElapsed, prefersReducedMotion);
+    }
+
+    const opticalState = transitionController.getOpticalUniformState();
+    const useFullFrame =
+      phase === 'APPROACH' &&
+      opticalState.active &&
+      opticalState.scope === 'full-frame' &&
+      opticalState.qualityTier > 0 &&
+      Boolean(latestFrameOut?.destinationTexture);
+
+    if (useFullFrame && latestFrameOut) {
+      const targetW = Math.max(1, latestFrameOut.drawingBufferWidth);
+      const targetH = Math.max(1, latestFrameOut.drawingBufferHeight);
+      ensureFullFrameCompositor(targetW, targetH);
+
+      if (fullFrameTarget && fullFrameMaterial && fullFramePassScene && fullFramePassCamera) {
+        const prevTarget = activeRenderer.getRenderTarget();
+        const prevToneMapping = activeRenderer.toneMapping;
+        const prevExposure = activeRenderer.toneMappingExposure;
+        const prevColorSpace = activeRenderer.outputColorSpace;
+
+        try {
+          // 1. Render linear HDR lens housing into fullFrameTarget with bore pixels alpha-punched cleanly.
+          previewMaterial.uniforms.uFullFrameMask.value = 1;
+          previewMaterial.blending = THREE.NoBlending;
+          activeRenderer.setRenderTarget(fullFrameTarget);
+          activeRenderer.setClearColor(0x0a0a0a, 1);
+          activeRenderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+          activeRenderer.toneMapping = THREE.NoToneMapping;
+          activeRenderer.autoClear = true;
+          activeRenderer.shadowMap.enabled = false;
+          activeRenderer.clear(true, true, false);
+          activeRenderer.render(scene, camera);
+        } finally {
+          previewMaterial.uniforms.uFullFrameMask.value = 0;
+          previewMaterial.blending = THREE.NormalBlending;
+        }
+
+        // 2. Single-pass Full-Frame Optical Composite -> Screen (zero double tone-mapping, zero double warp).
+        applyOpticalUniformState(fullFrameMaterial.uniforms, opticalState);
+        fullFrameMaterial.uniforms.uHomeFrame.value = fullFrameTarget.texture;
+        fullFrameMaterial.uniforms.uDestinationFrame.value = latestFrameOut.destinationTexture;
+        fullFrameMaterial.uniforms.uResolution.value.set(targetW, targetH);
+        fullFrameMaterial.uniforms.uExposure.value = currentExposure;
+        fullFrameMaterial.uniforms.uProjectionAlignment.value = latestFrameOut.projectionAlignment;
+        fullFrameMaterial.uniforms.uDetailZoom.value = latestFrameOut.detailZoom;
+        fullFrameMaterial.uniforms.uTargetAspect.value = targetW / Math.max(1, targetH);
+        fullFrameMaterial.uniforms.uApertureScreenRadius.value = latestFrameOut.metrics?.projectedRadiusUvY ?? 0.35;
+
+        activeRenderer.setRenderTarget(prevTarget);
+        activeRenderer.outputColorSpace = prevColorSpace;
+        activeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+        activeRenderer.toneMappingExposure = 1;
+        activeRenderer.clear(true, true, false);
+        activeRenderer.render(fullFramePassScene, fullFramePassCamera);
+
+        activeRenderer.toneMapping = prevToneMapping;
+        activeRenderer.toneMappingExposure = prevExposure;
+        return;
+      }
+    }
+
     activeRenderer.setClearColor(0x0a0a0a, 1);
     activeRenderer.outputColorSpace = THREE.SRGBColorSpace;
     activeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -685,6 +811,17 @@ export async function mountHomeLensScene(
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
     const releaseGpuMemory = () => {
+      untrackFullFrameTarget?.();
+      untrackFullFrameTarget = null;
+      fullFrameTarget?.dispose();
+      fullFrameTarget = null;
+      fullFrameMaterial?.dispose();
+      fullFrameMaterial = null;
+      fullFrameQuadGeometry?.dispose();
+      fullFrameQuadGeometry = null;
+      fullFramePassScene?.clear();
+      fullFramePassScene = null;
+      fullFramePassCamera = null;
       disposeModel(model);
       Object.values(previewTextures).forEach(texture => texture.dispose());
       livePortal?.dispose();

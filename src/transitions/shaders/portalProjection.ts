@@ -24,10 +24,15 @@ export const portalProjectionFragmentShader = /* glsl */ `
   uniform float previewZoom;
   uniform float detailZoom;
   uniform float uProjectionAlignment;
+  uniform float uFullFrameMask;
   varying vec2 vUv;
   varying vec3 vDomeNormal;
 
   void main() {
+    if (uFullFrameMask > 0.5) {
+      gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+      return;
+    }
     vec3 normal = normalize(vDomeNormal);
     float align = clamp(uProjectionAlignment, 0.0, 1.0);
     float curvature = (1.0 - clamp(detailZoom, 0.0, 1.0)) * (1.0 - align);
@@ -84,6 +89,7 @@ export function createPortalProjectionMaterial(
       detailZoom: { value: 0 },
       uProjectionAlignment: { value: 0 },
       uColorBlend: { value: 0 },
+      uFullFrameMask: { value: 0 },
       domeRadius: { value: opticalRadius },
     },
     vertexShader: portalProjectionVertexShader,

@@ -164,6 +164,7 @@ export function computeApertureViewportCoverage(
 
   let minProjectedRadius = Infinity;
   let maxProjectedRadius = 0;
+  let maxProjectedRadiusY = 0;
 
   for (let i = 0; i < RING_SAMPLES; i += 1) {
     const angle = (i / RING_SAMPLES) * Math.PI * 2;
@@ -176,6 +177,7 @@ export function computeApertureViewportCoverage(
     ringPoly[i].y = tempProjected.y;
 
     const r = Math.hypot(tempProjected.x - cx, tempProjected.y - cy);
+    maxProjectedRadiusY = Math.max(maxProjectedRadiusY, Math.abs(tempProjected.y - cy));
     if (r < minProjectedRadius) minProjectedRadius = r;
     if (r > maxProjectedRadius) maxProjectedRadius = r;
   }
@@ -222,6 +224,7 @@ export function computeApertureViewportCoverage(
   return {
     projectedCenterNdc: { x: cx, y: cy },
     projectedCenterUv: { x: cx * 0.5 + 0.5, y: cy * 0.5 + 0.5 },
+    projectedRadiusUvY: Math.max(0.01, maxProjectedRadiusY * 0.5),
     apertureCoverage: minCornerCoverage,
     allCornersCovered: allInside,
     worldRadius,

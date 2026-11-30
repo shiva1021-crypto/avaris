@@ -10,6 +10,7 @@ import {
   type OpticalShaderUniformState,
 } from '../../transitions/opticalConfig';
 import {
+  applyOpticalUniformState,
   createOpticalUniforms,
   opticalDistortionGlsl,
   opticalDistortionUniformDeclarations,
@@ -46,17 +47,37 @@ const foregroundMergeFragmentShader = `
   varying vec2 vUv;
 
   void main() {
+    vec2 safeMin = vec2(1.0) / max(uOpticalResolution, vec2(1.0));
     vec2 sampleUv = computeOpticalSampleUv(vUv, uOpticalResolution);
+    vec2 disp = computePrismaticOffset(vUv, sampleUv, uOpticalResolution);
     vec4 fg = texture2D(uForeground, sampleUv);
+    vec2 rUv = clamp(sampleUv + disp, safeMin, vec2(1.0) - safeMin);
+    vec2 bUv = clamp(sampleUv - disp, safeMin, vec2(1.0) - safeMin);
+
+    vec3 baseEncoded = length(disp) > 0.00001
+      ? vec3(
+          texture2D(uBase, rUv).r,
+          texture2D(uBase, sampleUv).g,
+          texture2D(uBase, bUv).b
+        )
+      : texture2D(uBase, sampleUv).rgb;
+
     if (fg.a <= 0.001) {
-      gl_FragColor = texture2D(uBase, sampleUv);
+      gl_FragColor = vec4(baseEncoded, 1.0);
       return;
     }
-    gl_FragColor = vec4(fg.rgb, 1.0);
+
+    vec3 fgLinear = length(disp) > 0.00001
+      ? vec3(
+          texture2D(uForeground, rUv).r,
+          fg.g,
+          texture2D(uForeground, bUv).b
+        )
+      : fg.rgb;
+    gl_FragColor = vec4(fgLinear, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
     vec3 fgEncoded = gl_FragColor.rgb;
-    vec3 baseEncoded = texture2D(uBase, sampleUv).rgb;
     gl_FragColor = vec4(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), 1.0);
   }
 `;
@@ -277,26 +298,8 @@ export class RenderPipeline {
       return;
     }
     this.opticalActive = state.active && state.qualityTier > 0;
-    const targets = [this.compositeMaterial.uniforms, this.foregroundMergeMaterial.uniforms];
-    for (let i = 0; i < targets.length; i += 1) {
-      const u = targets[i];
-      u.uOpticalActive.value = this.opticalActive ? 1 : 0;
-      u.uOpticalQuality.value = state.qualityTier;
-      u.uOpticalCenter.value.set(state.center[0], state.center[1]);
-      u.uOpticalTime.value = state.time;
-      u.uGlassEffective.value = state.glassEffective;
-      u.uGlassCurvature.value = state.glassCurvature;
-      u.uGlassRadius.value = state.glassRadius;
-      u.uGlassFalloff.value = state.glassFalloff;
-      u.uGlassMovementSpeed.value = state.glassMovementSpeed;
-      u.uGlassCenterProtection.value = state.glassCenterProtection;
-      u.uWarpEffective.value = state.warpEffective;
-      u.uWarpRadialCompression.value = state.warpRadialCompression;
-      u.uWarpPeripheralStretch.value = state.warpPeripheralStretch;
-      u.uWarpRadius.value = state.warpRadius;
-      u.uWarpCentralSharpness.value = state.warpCentralSharpness;
-      u.uWarpFalloff.value = state.warpFalloff;
-    }
+    applyOpticalUniformState(this.compositeMaterial.uniforms, state);
+    applyOpticalUniformState(this.foregroundMergeMaterial.uniforms, state);
   }
 
   addCleanForeground(object: THREE.Object3D) {

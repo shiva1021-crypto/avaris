@@ -75,6 +75,9 @@ export const compositeFragmentShader = `
     float edgeMask = 1.0;
 
     vec2 chroma = centered * radius2 * 0.00018;
+    if (uOpticalApplyInComposite > 0.5) {
+      chroma += computePrismaticOffset(vUv, baseUv, uResolution);
+    }
     float red = texture2D(uScene, clamp(warpedUv + chroma, safeMin, vec2(1.0) - safeMin)).r;
     float green = texture2D(uScene, warpedUv).g;
     float blue = texture2D(uScene, clamp(warpedUv - chroma, safeMin, vec2(1.0) - safeMin)).b;
