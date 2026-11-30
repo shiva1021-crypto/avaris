@@ -293,7 +293,7 @@ export function createStudioWorld(
           void warmShadersForCamera(warmCam);
         });
       }
-    }, 150);
+    }, 50);
     weddingsTimer = window.setTimeout(() => {
       if (!disposed) {
         void ensureWeddingsEvents().then(() => {
