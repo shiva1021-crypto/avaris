@@ -22,7 +22,8 @@ export type OpticalPresetId =
   | 'full-frame-optical-warp'
   | 'mybi-liquid-singularity'
   | 'mybi-spatial-collapse'
-  | 'mybi-cinematic-optics';
+  | 'mybi-cinematic-optics'
+  | 'steven-reference';
 
 export interface LiquidGlassConfig {
   enabled: boolean;
@@ -101,6 +102,18 @@ export interface AnamorphicWarpConfig {
   decayEasing: OpticalEasingName;
 }
 
+export interface StevenReferenceConfig {
+  enabled: boolean;
+  cameraAcceleration: number;
+  radialBlurIntensity: number;
+  blurRadius: number;
+  sampleCount: number;
+  chromaticDispersion: number;
+  barrelDistortion: number;
+  peakProgress: number;
+  decayProgress: number;
+}
+
 export interface OpticalTransitionConfig {
   presetId: OpticalPresetId | 'custom';
   scope: DistortionScope;
@@ -111,6 +124,7 @@ export interface OpticalTransitionConfig {
   gravitationalWave: GravitationalWaveConfig;
   prismaticDispersion: PrismaticDispersionConfig;
   anamorphicWarp: AnamorphicWarpConfig;
+  stevenReference: StevenReferenceConfig;
 }
 
 export interface OpticalShaderUniformState {
@@ -150,6 +164,11 @@ export interface OpticalShaderUniformState {
   anamorphicAngleRad: number;
   anamorphicRadius: number;
   anamorphicFalloff: number;
+  radialBlurEffective: number;
+  radialBlurRadius: number;
+  radialBlurSamples: number;
+  radialChromaticDispersion: number;
+  radialBarrelDistortion: number;
 }
 
 export interface OpticalEnvelopeSnapshot {
@@ -159,6 +178,7 @@ export interface OpticalEnvelopeSnapshot {
   waveEnvelope: number;
   dispersionEnvelope: number;
   anamorphicEnvelope: number;
+  radialBlurEnvelope: number;
   glassEffective: number;
   warpEffective: number;
   waveEffective: number;
@@ -226,6 +246,16 @@ export const OPTICAL_PARAMETER_RANGES = {
     startProgress: { min: 0, max: 0.9, step: 0.01 },
     peakProgress: { min: 0.05, max: 0.95, step: 0.01 },
     endProgress: { min: 0.1, max: 0.99, step: 0.01 },
+  },
+  stevenReference: {
+    cameraAcceleration: { min: 0, max: 1, step: 0.01 },
+    radialBlurIntensity: { min: 0, max: 1.5, step: 0.01 },
+    blurRadius: { min: 0.005, max: 0.18, step: 0.001 },
+    sampleCount: { min: 8, max: 12, step: 1 },
+    chromaticDispersion: { min: 0, max: 0.06, step: 0.001 },
+    barrelDistortion: { min: -0.3, max: 0.3, step: 0.005 },
+    peakProgress: { min: 0.3, max: 0.7, step: 0.01 },
+    decayProgress: { min: 0.65, max: 0.95, step: 0.01 },
   },
 } as const;
 
@@ -306,6 +336,18 @@ const BASE_ANAMORPHIC: AnamorphicWarpConfig = {
   decayEasing: 'easeOutCubic',
 };
 
+const BASE_STEVEN_REFERENCE: StevenReferenceConfig = {
+  enabled: false,
+  cameraAcceleration: 0.72,
+  radialBlurIntensity: 1.0,
+  blurRadius: 0.11,
+  sampleCount: 10,
+  chromaticDispersion: 0.024,
+  barrelDistortion: 0.12,
+  peakProgress: 0.54,
+  decayProgress: 0.86,
+};
+
 function makePreset(
   presetId: OpticalPresetId,
   overrides: {
@@ -315,6 +357,7 @@ function makePreset(
     gravitationalWave?: Partial<GravitationalWaveConfig>;
     prismaticDispersion?: Partial<PrismaticDispersionConfig>;
     anamorphicWarp?: Partial<AnamorphicWarpConfig>;
+    stevenReference?: Partial<StevenReferenceConfig>;
   } = {},
 ): OpticalTransitionConfig {
   return {
@@ -327,6 +370,7 @@ function makePreset(
     gravitationalWave: { ...BASE_WAVE, ...overrides.gravitationalWave },
     prismaticDispersion: { ...BASE_DISPERSION, ...overrides.prismaticDispersion },
     anamorphicWarp: { ...BASE_ANAMORPHIC, ...overrides.anamorphicWarp },
+    stevenReference: { ...BASE_STEVEN_REFERENCE, ...overrides.stevenReference },
   };
 }
 
@@ -732,6 +776,20 @@ export const OPTICAL_PRESETS: Record<OpticalPresetId, OpticalTransitionConfig> =
       decayEasing: 'easeInCubic',
     },
   }),
+  'steven-reference': makePreset('steven-reference', {
+    scope: 'full-frame',
+    stevenReference: {
+      enabled: true,
+      cameraAcceleration: 0.72,
+      radialBlurIntensity: 1.0,
+      blurRadius: 0.11,
+      sampleCount: 10,
+      chromaticDispersion: 0.024,
+      barrelDistortion: 0.12,
+      peakProgress: 0.54,
+      decayProgress: 0.86,
+    },
+  }),
 };
 
 export const ZERO_OPTICAL_UNIFORM_STATE: OpticalShaderUniformState = {
@@ -771,6 +829,11 @@ export const ZERO_OPTICAL_UNIFORM_STATE: OpticalShaderUniformState = {
   anamorphicAngleRad: 0,
   anamorphicRadius: 1.1,
   anamorphicFalloff: 1.25,
+  radialBlurEffective: 0,
+  radialBlurRadius: 0,
+  radialBlurSamples: 0,
+  radialChromaticDispersion: 0,
+  radialBarrelDistortion: 0,
 };
 
 export function cloneOpticalConfig(config: OpticalTransitionConfig): OpticalTransitionConfig {
@@ -784,6 +847,7 @@ export function cloneOpticalConfig(config: OpticalTransitionConfig): OpticalTran
     gravitationalWave: { ...config.gravitationalWave },
     prismaticDispersion: { ...config.prismaticDispersion },
     anamorphicWarp: { ...config.anamorphicWarp },
+    stevenReference: { ...config.stevenReference },
   };
 }
 
@@ -864,6 +928,7 @@ export function sanitizeOpticalConfig(input: Partial<OpticalTransitionConfig>): 
   const gw = (input.gravitationalWave ?? {}) as Partial<GravitationalWaveConfig>;
   const pd = (input.prismaticDispersion ?? {}) as Partial<PrismaticDispersionConfig>;
   const aw = (input.anamorphicWarp ?? {}) as Partial<AnamorphicWarpConfig>;
+  const sr = (input.stevenReference ?? {}) as Partial<StevenReferenceConfig>;
 
   const validPresetIds = new Set(Object.keys(OPTICAL_PRESETS).concat('custom'));
   const validQuality = new Set<OpticalQualityMode>(['auto', 'high', 'medium', 'bypass']);
@@ -934,6 +999,17 @@ export function sanitizeOpticalConfig(input: Partial<OpticalTransitionConfig>): 
       radius: clamp(aw.radius, 0.25, 1.8, base.anamorphicWarp.radius),
       falloff: clamp(aw.falloff, 0.25, 3.0, base.anamorphicWarp.falloff),
       ...sanitizeTiming(aw, base.anamorphicWarp),
+    },
+    stevenReference: {
+      enabled: Boolean(sr.enabled),
+      cameraAcceleration: clamp(sr.cameraAcceleration, 0, 1, base.stevenReference.cameraAcceleration),
+      radialBlurIntensity: clamp(sr.radialBlurIntensity, 0, 1.5, base.stevenReference.radialBlurIntensity),
+      blurRadius: clamp(sr.blurRadius, 0.005, 0.18, base.stevenReference.blurRadius),
+      sampleCount: Math.round(clamp(sr.sampleCount, 8, 12, base.stevenReference.sampleCount)),
+      chromaticDispersion: clamp(sr.chromaticDispersion, 0, 0.06, base.stevenReference.chromaticDispersion),
+      barrelDistortion: clamp(sr.barrelDistortion, -0.3, 0.3, base.stevenReference.barrelDistortion),
+      peakProgress: clamp(sr.peakProgress, 0.3, 0.7, base.stevenReference.peakProgress),
+      decayProgress: clamp(sr.decayProgress, 0.65, 0.95, base.stevenReference.decayProgress),
     },
   };
 }

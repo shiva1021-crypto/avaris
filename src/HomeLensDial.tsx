@@ -30,6 +30,7 @@ export default function HomeLensDial({
   const onNavigateRef = useRef(onNavigate);
   const onTransitionStartRef = useRef(onTransitionStart);
   const [transitioning, setTransitioning] = useState(false);
+  const [transitionResourcesReady, setTransitionResourcesReady] = useState(false);
 
   revealedRef.current = revealed;
   onNavigateRef.current = onNavigate;
@@ -51,7 +52,10 @@ export default function HomeLensDial({
           deferReveal,
           onNavigate: path => onNavigateRef.current?.(path),
           onTransitionStart: path => onTransitionStartRef.current?.(path),
-          onApproachStart: () => {
+          onTransitionResourcesReady: () => {
+            setTransitionResourcesReady(true);
+          },
+          onCameraMovementStart: () => {
             setTransitioning(true);
           },
           onTransitionFailed: () => {
@@ -113,7 +117,7 @@ export default function HomeLensDial({
       <button
         type="button"
         className="home-hero-explore"
-        disabled={transitioning}
+        disabled={transitioning || !transitionResourcesReady}
         onClick={() => sceneRef.current?.explore()}
       >
         <span className="home-explore-dot" aria-hidden="true" />

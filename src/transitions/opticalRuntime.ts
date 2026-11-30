@@ -10,6 +10,7 @@ import {
   type OpticalTransitionConfig,
 } from './opticalConfig';
 import type { Phase4CompositeHookParams } from './types';
+import { perfMark, perfMeasure } from './perfMarks';
 
 export interface Phase4ExtendedHookParams extends Phase4CompositeHookParams {
   pipeline?: RenderPipeline | null;
@@ -24,6 +25,7 @@ export class OpticalPhase4Runtime {
   private adaptiveQualityTier = 1; // 1 = high, 0.5 = medium, 0 = bypass
   private overBudgetFrames = 0;
   private underBudgetFrames = 0;
+  private recordedFirstStevenEffect = false;
   private lastEnvelope: OpticalEnvelopeSnapshot = {
     scope: 'destination-only',
     glassEnvelope: 0,
@@ -31,6 +33,7 @@ export class OpticalPhase4Runtime {
     waveEnvelope: 0,
     dispersionEnvelope: 0,
     anamorphicEnvelope: 0,
+    radialBlurEnvelope: 0,
     glassEffective: 0,
     warpEffective: 0,
     waveEffective: 0,
@@ -70,6 +73,7 @@ export class OpticalPhase4Runtime {
     this.adaptiveQualityTier = 1;
     this.overBudgetFrames = 0;
     this.underBudgetFrames = 0;
+    this.recordedFirstStevenEffect = false;
   }
 
   private resolveEffectiveQualityTier(
@@ -108,6 +112,13 @@ export class OpticalPhase4Runtime {
       if (this.underBudgetFrames >= 6 && this.adaptiveQualityTier < 1) {
         this.adaptiveQualityTier = Math.min(1, this.adaptiveQualityTier + 0.5);
       }
+    }
+    if (
+      this.config.stevenReference.enabled &&
+      this.config.quality === 'auto' &&
+      this.adaptiveQualityTier === 0
+    ) {
+      this.adaptiveQualityTier = 0.5;
     }
     return this.adaptiveQualityTier;
   }
@@ -165,6 +176,18 @@ export class OpticalPhase4Runtime {
     const waveEnvelope = env(gravitationalWave);
     const dispersionEnvelope = env(prismaticDispersion);
     const anamorphicEnvelope = env(anamorphicWarp);
+    const steven = this.config.stevenReference;
+    const radialBlurEnvelope =
+      steven.enabled && master > 0.0001 && qualityTier > 0
+        ? evaluateTemporalEnvelope(
+            progress,
+            0,
+            steven.peakProgress,
+            steven.decayProgress,
+            'easeInCubic',
+            'easeInOutCubic',
+          )
+        : 0;
 
     const computeVelFactor = (influence: number) => {
       const normalizedVelocity = Math.min(1.6, Math.max(0, cameraVelocity) / 4.5);
@@ -181,6 +204,18 @@ export class OpticalPhase4Runtime {
     const waveEffective = waveEnvelope * gravitationalWave.intensity * master;
     const dispersionEffective = dispersionEnvelope * prismaticDispersion.intensity * master * dispVelFactor;
     const anamorphicEffective = anamorphicEnvelope * anamorphicWarp.intensity * master;
+    const normalizedMotionVelocity = Math.min(1, Math.max(0, cameraVelocity) / 8);
+    const radialBlurEffective =
+      radialBlurEnvelope *
+      steven.radialBlurIntensity *
+      master *
+      (cameraVelocity > 0.0001 ? normalizedMotionVelocity : 0);
+    if (steven.enabled && radialBlurEffective > 0.0001 && !this.recordedFirstStevenEffect) {
+      this.recordedFirstStevenEffect = true;
+      perfMark('mybi:first-optical-effect');
+      perfMeasure('mybi:click-to-first-optical-effect', 'mybi:explore-click', 'mybi:first-optical-effect');
+      perfMeasure('mybi:approach-to-first-optical-effect', 'mybi:approach-start', 'mybi:first-optical-effect');
+    }
 
     const active =
       qualityTier > 0 &&
@@ -188,7 +223,8 @@ export class OpticalPhase4Runtime {
         warpEffective > 0.0001 ||
         waveEffective > 0.0001 ||
         dispersionEffective > 0.0001 ||
-        anamorphicEffective > 0.0001);
+        anamorphicEffective > 0.0001 ||
+        radialBlurEffective > 0.0001);
 
     this.lastEnvelope = {
       scope,
@@ -197,6 +233,7 @@ export class OpticalPhase4Runtime {
       waveEnvelope,
       dispersionEnvelope,
       anamorphicEnvelope,
+      radialBlurEnvelope,
       glassEffective,
       warpEffective,
       waveEffective,
@@ -254,6 +291,14 @@ export class OpticalPhase4Runtime {
     this.lastUniformState.anamorphicAngleRad = (anamorphicWarp.angleDeg * Math.PI) / 180;
     this.lastUniformState.anamorphicRadius = anamorphicWarp.radius;
     this.lastUniformState.anamorphicFalloff = anamorphicWarp.falloff;
+    this.lastUniformState.radialBlurEffective = radialBlurEffective;
+    this.lastUniformState.radialBlurRadius = steven.blurRadius;
+    this.lastUniformState.radialBlurSamples = Math.min(
+      steven.sampleCount,
+      qualityTier >= 0.75 ? 12 : 8,
+    );
+    this.lastUniformState.radialChromaticDispersion = steven.chromaticDispersion;
+    this.lastUniformState.radialBarrelDistortion = steven.barrelDistortion;
 
     // Avoid double distortion: in Full Frame during APPROACH (when home scene runs the unified full-frame pass),
     // keep RenderPipeline's destination buffer undistorted; carry into fullscreen pipeline at CROSSOVER/SETTLING.
@@ -274,6 +319,7 @@ export class OpticalPhase4Runtime {
       waveEnvelope: 0,
       dispersionEnvelope: 0,
       anamorphicEnvelope: 0,
+      radialBlurEnvelope: 0,
       glassEffective: 0,
       warpEffective: 0,
       waveEffective: 0,

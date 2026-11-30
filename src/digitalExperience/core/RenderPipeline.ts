@@ -104,6 +104,10 @@ export class RenderPipeline {
   private readonly passCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly passQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
   private readonly cleanForeground: THREE.Object3D[] = [];
+  private readonly visibleForegroundScratch: THREE.Object3D[] = [];
+  private readonly foregroundVisibilityScratch: boolean[] = [];
+  private readonly reflectionVisibilityScratch: boolean[] = [];
+  private readonly sceneVisibilityScratch: boolean[] = [];
   private readonly mirrorCamera = new THREE.PerspectiveCamera();
   private readonly reflectorPosition = new THREE.Vector3();
   private readonly cameraPosition = new THREE.Vector3();
@@ -279,10 +283,10 @@ export class RenderPipeline {
     this.scaledHeight = Math.max(1, Math.round(this.height * this.transitionScale));
     const reflectionScale = this.mobile ? 0.28 : 0.38;
     const bloomScale = this.mobile ? 0.2 : 0.26;
-    this.reflectionWidth = Math.max(1, Math.round(this.width * reflectionScale));
-    this.reflectionHeight = Math.max(1, Math.round(this.height * reflectionScale));
-    this.bloomWidth = Math.max(1, Math.round(this.width * bloomScale));
-    this.bloomHeight = Math.max(1, Math.round(this.height * bloomScale));
+    this.reflectionWidth = Math.max(1, Math.round(this.scaledWidth * reflectionScale));
+    this.reflectionHeight = Math.max(1, Math.round(this.scaledHeight * reflectionScale));
+    this.bloomWidth = Math.max(1, Math.round(this.scaledWidth * bloomScale));
+    this.bloomHeight = Math.max(1, Math.round(this.scaledHeight * bloomScale));
 
     this.sceneTarget.setSize(this.scaledWidth, this.scaledHeight);
     this.reflectionRaw.setSize(this.reflectionWidth, this.reflectionHeight);
@@ -437,14 +441,27 @@ export class RenderPipeline {
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1;
 
-      const foregroundVisibility = this.cleanForeground.map(object => object.visible);
-      this.cleanForeground.forEach(object => { object.visible = false; });
+      const foregroundVisibility = this.foregroundVisibilityScratch;
+      const visibleForeground = this.visibleForegroundScratch;
+      foregroundVisibility.length = this.cleanForeground.length;
+      visibleForeground.length = 0;
+      for (let i = 0; i < this.cleanForeground.length; i += 1) {
+        const object = this.cleanForeground[i];
+        foregroundVisibility[i] = object.visible;
+        if (object.visible) visibleForeground.push(object);
+        object.visible = false;
+      }
 
       const shouldUpdateReflection = !this.hasReflectionTexture || options.updateReflection !== false;
       if (shouldUpdateReflection) {
         this.updateMirrorCamera(camera);
-        const visibility = this.reflectionExclusions.map(object => object.visible);
-        this.reflectionExclusions.forEach(object => { object.visible = false; });
+        const visibility = this.reflectionVisibilityScratch;
+        visibility.length = this.reflectionExclusions.length;
+        for (let i = 0; i < this.reflectionExclusions.length; i += 1) {
+          const object = this.reflectionExclusions[i];
+          visibility[i] = object.visible;
+          object.visible = false;
+        }
 
         this.renderer.setRenderTarget(this.reflectionRaw);
         this.renderer.clear();
@@ -461,7 +478,9 @@ export class RenderPipeline {
         passCount += 2;
         this.reflectionMaterial.setReflection(this.reflectionBlurB.texture);
         this.hasReflectionTexture = true;
-        this.reflectionExclusions.forEach((object, index) => { object.visible = visibility[index]; });
+        for (let i = 0; i < this.reflectionExclusions.length; i += 1) {
+          this.reflectionExclusions[i].visible = visibility[i];
+        }
       }
 
       this.renderer.setRenderTarget(this.sceneTarget);
@@ -482,10 +501,9 @@ export class RenderPipeline {
       );
       passCount += 2;
 
-      this.cleanForeground.forEach((object, index) => {
-        object.visible = foregroundVisibility[index];
-      });
-      const visibleForeground = this.cleanForeground.filter(object => object.visible);
+      for (let i = 0; i < this.cleanForeground.length; i += 1) {
+        this.cleanForeground[i].visible = foregroundVisibility[i];
+      }
 
       this.compositeMaterial.uniforms.uScene.value = this.sceneTarget.texture;
       this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
@@ -499,24 +517,29 @@ export class RenderPipeline {
         this.renderPass(this.compositeMaterial, this.compositeTempTarget);
         passCount += 1;
 
-        const childVisibility = scene.children.map(child => child.visible);
+        const childVisibility = this.sceneVisibilityScratch;
+        childVisibility.length = scene.children.length;
+        for (let i = 0; i < scene.children.length; i += 1) {
+          childVisibility[i] = scene.children[i].visible;
+        }
         const background = scene.background;
         scene.background = null;
         this.renderer.setClearColor(0x000000, 0);
         this.renderer.setRenderTarget(this.foregroundTarget);
         this.renderer.clear(true, true, false);
         this.renderer.autoClear = false;
-        visibleForeground.forEach(foreground => {
-          scene.children.forEach(child => {
-            child.visible = child === foreground;
-          });
+        for (let foregroundIndex = 0; foregroundIndex < visibleForeground.length; foregroundIndex += 1) {
+          const foreground = visibleForeground[foregroundIndex];
+          for (let childIndex = 0; childIndex < scene.children.length; childIndex += 1) {
+            scene.children[childIndex].visible = scene.children[childIndex] === foreground;
+          }
           this.renderer.render(scene, camera);
           passCount += 1;
-        });
+        }
         scene.background = background;
-        scene.children.forEach((child, index) => {
-          child.visible = childVisibility[index];
-        });
+        for (let i = 0; i < scene.children.length; i += 1) {
+          scene.children[i].visible = childVisibility[i];
+        }
 
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = 1;
@@ -533,7 +556,11 @@ export class RenderPipeline {
         passCount += 1;
 
         if (visibleForeground.length > 0) {
-          const childVisibility = scene.children.map(child => child.visible);
+          const childVisibility = this.sceneVisibilityScratch;
+          childVisibility.length = scene.children.length;
+          for (let i = 0; i < scene.children.length; i += 1) {
+            childVisibility[i] = scene.children[i].visible;
+          }
           const background = scene.background;
           scene.background = null;
           this.renderer.autoClear = false;
@@ -541,17 +568,18 @@ export class RenderPipeline {
           this.renderer.toneMappingExposure = 1;
           this.renderer.setRenderTarget(outputTarget);
           this.renderer.clearDepth();
-          visibleForeground.forEach(foreground => {
-            scene.children.forEach(child => {
-              child.visible = child === foreground;
-            });
+          for (let foregroundIndex = 0; foregroundIndex < visibleForeground.length; foregroundIndex += 1) {
+            const foreground = visibleForeground[foregroundIndex];
+            for (let childIndex = 0; childIndex < scene.children.length; childIndex += 1) {
+              scene.children[childIndex].visible = scene.children[childIndex] === foreground;
+            }
             this.renderer.render(scene, camera);
             passCount += 1;
-          });
+          }
           scene.background = background;
-          scene.children.forEach((child, index) => {
-            child.visible = childVisibility[index];
-          });
+          for (let i = 0; i < scene.children.length; i += 1) {
+            scene.children[i].visible = childVisibility[i];
+          }
         }
       }
       this.lastPassCount = passCount;

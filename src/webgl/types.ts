@@ -36,6 +36,7 @@ export interface StudioWebGLController {
   activateScene(id: StudioWebGLSceneId | null): void;
   beginHandover(targetId: StudioWebGLSceneId): void;
   resetFrameClock(): void;
+  getLastFrameDurationMs(): number;
   getLastGpuFrameMs(): number | null;
   getCssDimensions(): { width: number; height: number; pixelRatio: number };
   renderImmediate(id?: StudioWebGLSceneId): void;

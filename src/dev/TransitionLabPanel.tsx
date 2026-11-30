@@ -13,6 +13,7 @@ import {
   type OpticalQualityMode,
   type OpticalTransitionConfig,
   type PrismaticDispersionConfig,
+  type StevenReferenceConfig,
   type SpatialCompressionConfig,
 } from '../transitions/opticalConfig';
 import type { TransitionLabDiagnostics } from '../transitions/types';
@@ -38,6 +39,7 @@ const PRESET_LIST: Array<{ id: OpticalPresetId; label: string }> = [
   { id: 'mybi-liquid-singularity', label: 'MYBI Liquid Singularity' },
   { id: 'mybi-spatial-collapse', label: 'MYBI Spatial Collapse' },
   { id: 'mybi-cinematic-optics', label: 'MYBI Cinematic Optics' },
+  { id: 'steven-reference', label: 'Steven Reference' },
 ];
 
 const EASING_OPTIONS: OpticalEasingName[] = [
@@ -272,6 +274,11 @@ export default function TransitionLabPanel({
   const handleSelectPreset = (presetId: OpticalPresetId) => {
     const cloned = cloneOpticalConfig(OPTICAL_PRESETS[presetId]);
     pushConfig(cloned);
+    if (presetId === 'steven-reference') {
+      setDuration(2);
+      window.__MYBI_DEV__?.setTransitionDuration?.(2);
+      setTargetPath('/services/');
+    }
     showNotice(`Preset: ${presetId}`);
   };
 
@@ -366,6 +373,12 @@ export default function TransitionLabPanel({
     pushConfig({ ...config, presetId: 'custom', prismaticDispersion: { ...config.prismaticDispersion, ...patch } });
   const updateAnamorphic = (patch: Partial<AnamorphicWarpConfig>) =>
     pushConfig({ ...config, presetId: 'custom', anamorphicWarp: { ...config.anamorphicWarp, ...patch } });
+  const updateStevenReference = (patch: Partial<StevenReferenceConfig>) =>
+    pushConfig({
+      ...config,
+      presetId: 'steven-reference',
+      stevenReference: { ...config.stevenReference, ...patch },
+    });
 
   const handleCopyJson = async () => {
     const text = JSON.stringify(config, null, 2);
@@ -402,10 +415,10 @@ export default function TransitionLabPanel({
   const env = diag?.opticalEnvelope;
 
   return (
-    <aside className="transition-lab-panel" aria-label="MYBI Phase 5 Signature Transition Laboratory">
+    <aside className="transition-lab-panel" aria-label="MYBI Steven Reference Transition Laboratory">
       <div className="transition-lab-header">
         <div className="transition-lab-title-group">
-          <h2 className="transition-lab-title">Signature Transition Lab · Phase 5</h2>
+          <h2 className="transition-lab-title">Steven Reference Transition</h2>
           <span className="transition-lab-subtitle">
             {diag?.state ?? 'IDLE'} · {config.presetId} · {config.scope}
           </span>
@@ -447,6 +460,7 @@ export default function TransitionLabPanel({
               className="transition-lab-select"
               value={targetPath}
               onChange={e => setTargetPath(e.target.value)}
+              disabled={config.stevenReference.enabled}
               aria-label="Target destination"
             >
               {DESTINATIONS.map(d => (
@@ -550,6 +564,7 @@ export default function TransitionLabPanel({
                   pushConfig({ ...config, presetId: 'custom', scope: e.target.value as DistortionScope })
                 }
                 aria-label="Distortion scope"
+                disabled={config.stevenReference.enabled}
               >
                 <option value="destination-only">Destination Only</option>
                 <option value="full-frame">Full Frame</option>
@@ -575,6 +590,66 @@ export default function TransitionLabPanel({
             onChange={v => pushConfig({ ...config, presetId: 'custom', masterIntensity: v })}
           />
         </section>
+
+        {config.stevenReference.enabled && (
+          <section className="transition-lab-section">
+            <div className="transition-lab-section-title">Steven Reference Motion</div>
+            <LabSlider
+              label="Camera Acceleration"
+              value={config.stevenReference.cameraAcceleration}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.cameraAcceleration}
+              onChange={v => updateStevenReference({ cameraAcceleration: v })}
+            />
+            <LabSlider
+              label="Radial Blur Intensity"
+              value={config.stevenReference.radialBlurIntensity}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.radialBlurIntensity}
+              onChange={v => updateStevenReference({ radialBlurIntensity: v })}
+            />
+            <LabSlider
+              label="Blur Radius"
+              value={config.stevenReference.blurRadius}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.blurRadius}
+              onChange={v => updateStevenReference({ blurRadius: v })}
+            />
+            <LabSlider
+              label="Radial Samples"
+              value={config.stevenReference.sampleCount}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.sampleCount}
+              onChange={v => updateStevenReference({ sampleCount: v })}
+            />
+            <LabSlider
+              label="Chromatic Dispersion"
+              value={config.stevenReference.chromaticDispersion}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.chromaticDispersion}
+              onChange={v => updateStevenReference({ chromaticDispersion: v })}
+            />
+            <LabSlider
+              label="Barrel Distortion"
+              value={config.stevenReference.barrelDistortion}
+              {...OPTICAL_PARAMETER_RANGES.stevenReference.barrelDistortion}
+              onChange={v => updateStevenReference({ barrelDistortion: v })}
+            />
+            <LabSlider
+              label="Peak Effect Timing"
+              value={config.stevenReference.peakProgress * 100}
+              min={OPTICAL_PARAMETER_RANGES.stevenReference.peakProgress.min * 100}
+              max={OPTICAL_PARAMETER_RANGES.stevenReference.peakProgress.max * 100}
+              step={1}
+              suffix="%"
+              onChange={v => updateStevenReference({ peakProgress: v / 100 })}
+            />
+            <LabSlider
+              label="Effect Decay Timing"
+              value={config.stevenReference.decayProgress * 100}
+              min={OPTICAL_PARAMETER_RANGES.stevenReference.decayProgress.min * 100}
+              max={OPTICAL_PARAMETER_RANGES.stevenReference.decayProgress.max * 100}
+              step={1}
+              suffix="%"
+              onChange={v => updateStevenReference({ decayProgress: v / 100 })}
+            />
+          </section>
+        )}
 
         {/* Effect A — Liquid Glass */}
         <section className="transition-lab-section">
@@ -713,7 +788,7 @@ export default function TransitionLabPanel({
           <div className="transition-lab-section-head">
             <span className="transition-lab-section-title">Envelopes & JSON</span>
             <span className="transition-lab-row-val">
-              A:{(env?.glassEffective ?? 0).toFixed(2)} B:{(env?.warpEffective ?? 0).toFixed(2)} C:{(env?.waveEffective ?? 0).toFixed(2)} D:{(env?.dispersionEffective ?? 0).toFixed(2)} E:{(env?.anamorphicEffective ?? 0).toFixed(2)}
+              A:{(env?.glassEffective ?? 0).toFixed(2)} B:{(env?.warpEffective ?? 0).toFixed(2)} C:{(env?.waveEffective ?? 0).toFixed(2)} D:{(env?.dispersionEffective ?? 0).toFixed(2)} E:{(env?.anamorphicEffective ?? 0).toFixed(2)} R:{(env?.radialBlurEnvelope ?? 0).toFixed(2)}
             </span>
           </div>
           <div className="transition-lab-btn-row">

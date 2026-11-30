@@ -38,6 +38,11 @@ export function createOpticalUniforms() {
     uAnamorphicAngleRad: { value: 0 },
     uAnamorphicRadius: { value: 1.1 },
     uAnamorphicFalloff: { value: 1.25 },
+    uRadialBlurEffective: { value: 0 },
+    uRadialBlurRadius: { value: 0 },
+    uRadialBlurSamples: { value: 0 },
+    uRadialChromaticDispersion: { value: 0 },
+    uRadialBarrelDistortion: { value: 0 },
   };
 }
 
@@ -77,6 +82,11 @@ export const opticalDistortionUniformDeclarations = /* glsl */ `
   uniform float uAnamorphicAngleRad;
   uniform float uAnamorphicRadius;
   uniform float uAnamorphicFalloff;
+  uniform float uRadialBlurEffective;
+  uniform float uRadialBlurRadius;
+  uniform float uRadialBlurSamples;
+  uniform float uRadialChromaticDispersion;
+  uniform float uRadialBarrelDistortion;
 `;
 
 export const opticalDistortionGlsl = /* glsl */ `
@@ -255,10 +265,11 @@ export const fullFrameCompositeFragmentShader = /* glsl */ `
     return outRgb;
   }
 
-  void main() {
+  vec3 sampleComposedFrame(vec2 screenUv) {
     vec2 safeMin = vec2(1.0) / max(uResolution, vec2(1.0));
-    vec2 warpedUv = computeOpticalSampleUv(vUv, uResolution);
-    vec2 disp = computePrismaticOffset(vUv, warpedUv, uResolution);
+    vec2 sourceUv = clamp(screenUv, safeMin, vec2(1.0) - safeMin);
+    vec2 warpedUv = computeOpticalSampleUv(sourceUv, uResolution);
+    vec2 disp = computePrismaticOffset(sourceUv, warpedUv, uResolution);
 
     vec4 homeSample = texture2D(uHomeFrame, warpedUv);
     vec3 destColor = vec3(0.0);
@@ -290,8 +301,49 @@ export const fullFrameCompositeFragmentShader = /* glsl */ `
       }
     }
 
-    vec3 composed = mix(destColor, homeSrgb, clamp(homeSample.a, 0.0, 1.0));
-    gl_FragColor = vec4(composed, 1.0);
+    return mix(destColor, homeSrgb, clamp(homeSample.a, 0.0, 1.0));
+  }
+
+  void main() {
+    vec2 safeMin = vec2(1.0) / max(uResolution, vec2(1.0));
+    if (uRadialBlurEffective <= 0.0001 || uRadialBlurSamples < 1.0) {
+      gl_FragColor = vec4(sampleComposedFrame(vUv), 1.0);
+      return;
+    }
+
+    float aspect = uResolution.x / max(uResolution.y, 1.0);
+    vec2 aspectScale = aspect >= 1.0
+      ? vec2(aspect, 1.0)
+      : vec2(1.0, 1.0 / max(aspect, 0.001));
+    vec2 delta = (vUv - uOpticalCenter) * aspectScale;
+    float radiusSquared = dot(delta, delta);
+    vec2 radialDir = length(delta) > 0.0001 ? normalize(delta) / aspectScale : vec2(0.0);
+    vec2 barrelUv = uOpticalCenter + (vUv - uOpticalCenter) *
+      (1.0 + uRadialBarrelDistortion * uRadialBlurEffective * radiusSquared);
+    float blurDistance = uRadialBlurRadius * uRadialBlurEffective;
+    float sampleCount = clamp(floor(uRadialBlurSamples + 0.5), 1.0, 12.0);
+    vec3 accumulated = vec3(0.0);
+    float totalWeight = 0.0;
+
+    for (int i = 0; i < 12; i++) {
+      if (float(i) >= sampleCount) break;
+      float t = sampleCount > 1.0 ? float(i) / (sampleCount - 1.0) : 0.0;
+      float weight = mix(1.25, 0.75, t);
+      vec2 tapUv = barrelUv - radialDir * blurDistance * t;
+      accumulated += sampleComposedFrame(clamp(tapUv, safeMin, vec2(1.0) - safeMin)) * weight;
+      totalWeight += weight;
+    }
+
+    vec3 blurred = accumulated / max(totalWeight, 0.0001);
+    float chromaticOffset = blurDistance * uRadialChromaticDispersion * 4.0;
+    if (chromaticOffset > 0.00001) {
+      vec3 redTrail = sampleComposedFrame(clamp(barrelUv + radialDir * chromaticOffset, safeMin, vec2(1.0) - safeMin));
+      vec3 blueTrail = sampleComposedFrame(clamp(barrelUv - radialDir * chromaticOffset, safeMin, vec2(1.0) - safeMin));
+      blurred.r = mix(blurred.r, redTrail.r, 0.72);
+      blurred.b = mix(blurred.b, blueTrail.b, 0.72);
+    }
+
+    gl_FragColor = vec4(blurred, 1.0);
   }
 `;
 
@@ -340,5 +392,10 @@ export function applyOpticalUniformState(
   u.uAnamorphicAngleRad.value = state.anamorphicAngleRad;
   u.uAnamorphicRadius.value = state.anamorphicRadius;
   u.uAnamorphicFalloff.value = state.anamorphicFalloff;
+  u.uRadialBlurEffective.value = state.radialBlurEffective;
+  u.uRadialBlurRadius.value = state.radialBlurRadius;
+  u.uRadialBlurSamples.value = state.radialBlurSamples;
+  u.uRadialChromaticDispersion.value = state.radialChromaticDispersion;
+  u.uRadialBarrelDistortion.value = state.radialBarrelDistortion;
 }
 

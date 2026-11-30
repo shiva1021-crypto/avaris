@@ -66,6 +66,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const pendingGpuQueries: WebGLQuery[] = [];
   let activeGpuQuery: WebGLQuery | null = null;
   let lastGpuFrameMs: number | null = null;
+  let lastFrameDurationMs = 0;
 
   function pollCompletedGpuQueries() {
     if (!timerExt || pendingGpuQueries.length === 0) return;
@@ -170,6 +171,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
 
   function renderFrame(delta: number, advanceUpdate: boolean) {
     if (disposed || contextLost || !activeSceneId) return;
+    const frameStart = performance.now();
     const activeScene = scenes.get(activeSceneId);
     if (!activeScene) return;
 
@@ -194,6 +196,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       pendingGpuQueries.push(activeGpuQuery);
       activeGpuQuery = null;
     }
+    lastFrameDurationMs = performance.now() - frameStart;
   }
 
   function tick(now: number) {
@@ -467,6 +470,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     activateScene,
     beginHandover,
     resetFrameClock,
+    getLastFrameDurationMs: () => lastFrameDurationMs,
     getLastGpuFrameMs: () => lastGpuFrameMs,
     getCssDimensions: () => ({ width: cssWidth, height: cssHeight, pixelRatio: lastPixelRatio }),
     renderImmediate,

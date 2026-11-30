@@ -95,7 +95,8 @@ export interface HomeLensMountOptions {
   deferReveal?: boolean;
   onNavigate?: (path: string) => void;
   onTransitionStart?: (path: string) => Promise<void> | void;
-  onApproachStart?: () => void;
+  onTransitionResourcesReady?: () => void;
+  onCameraMovementStart?: () => void;
   onTransitionFailed?: () => void;
 }
 
@@ -307,6 +308,12 @@ export async function mountHomeLensScene(
   let fullFramePassCamera: THREE.OrthographicCamera | null = null;
   let fullFrameQuadGeometry: THREE.PlaneGeometry | null = null;
   let fullFrameMaterial: THREE.ShaderMaterial | null = null;
+  let fullFrameTargetWarm = false;
+  let fullFrameProgramWarm = false;
+  const unregisterFullFrameContextRestore = webgl.registerContextRestore(() => {
+    fullFrameTargetWarm = false;
+    fullFrameProgramWarm = false;
+  });
 
   function ensureFullFrameCompositor(width: number, height: number) {
     if (!fullFrameTarget) {
@@ -320,6 +327,7 @@ export async function mountHomeLensScene(
       });
       fullFrameTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
       untrackFullFrameTarget = webgl.trackRenderTarget(fullFrameTarget);
+      fullFrameTargetWarm = false;
 
       fullFramePassScene = new THREE.Scene();
       fullFramePassCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -347,6 +355,7 @@ export async function mountHomeLensScene(
       fullFramePassScene.add(quad);
     } else if (fullFrameTarget.width !== width || fullFrameTarget.height !== height) {
       fullFrameTarget.setSize(width, height);
+      fullFrameTargetWarm = false;
     }
   }
   let irisCyclePhase = 0;
@@ -400,7 +409,24 @@ export async function mountHomeLensScene(
     if (disposed) return;
     ensureFullFrameCompositor(width, height);
     if (fullFramePassScene && fullFramePassCamera) {
-      renderer.compile(fullFramePassScene, fullFramePassCamera);
+      if (!fullFrameProgramWarm) {
+        renderer.compile(fullFramePassScene, fullFramePassCamera);
+        fullFrameProgramWarm = true;
+      }
+      if (!fullFrameTargetWarm && fullFrameTarget) {
+        const previousTarget = renderer.getRenderTarget();
+        const previousClearColor = renderer.getClearColor(new THREE.Color());
+        const previousClearAlpha = renderer.getClearAlpha();
+        try {
+          renderer.setRenderTarget(fullFrameTarget);
+          renderer.setClearColor(0x000000, 0);
+          renderer.clear(true, true, false);
+          fullFrameTargetWarm = true;
+        } finally {
+          renderer.setRenderTarget(previousTarget);
+          renderer.setClearColor(previousClearColor, previousClearAlpha);
+        }
+      }
     }
   });
 
@@ -446,8 +472,8 @@ export async function mountHomeLensScene(
             portalCamera: portal.camera,
             homeCamera: camera,
             prepareRoute: () => Promise.resolve(options.onTransitionStart?.(targetPath)),
-            onApproachStart: () => {
-              options.onApproachStart?.();
+            onCameraMovementStart: () => {
+              options.onCameraMovementStart?.();
             },
             onCommitRoute: commitNavigation,
             onFailed: () => {
@@ -473,8 +499,8 @@ export async function mountHomeLensScene(
       portalCamera: livePortal.camera,
       homeCamera: camera,
       prepareRoute: () => Promise.resolve(options.onTransitionStart?.(targetPath)),
-      onApproachStart: () => {
-        options.onApproachStart?.();
+      onCameraMovementStart: () => {
+        options.onCameraMovementStart?.();
       },
       onCommitRoute: commitNavigation,
       onFailed: () => {
@@ -743,6 +769,7 @@ export async function mountHomeLensScene(
           activeRenderer.shadowMap.enabled = false;
           activeRenderer.clear(true, true, false);
           activeRenderer.render(scene, camera);
+          fullFrameTargetWarm = true;
         } finally {
           previewMaterial.uniforms.uFullFrameMask.value = 0;
           previewMaterial.blending = THREE.NormalBlending;
@@ -847,6 +874,7 @@ export async function mountHomeLensScene(
       window.removeEventListener('pointerleave', onPointerLeave);
     }
     signal.removeEventListener('abort', dispose);
+    unregisterFullFrameContextRestore();
     mixer.stopAllAction();
     mixer.uncacheRoot(model);
     const releaseGpuMemory = () => {
@@ -854,6 +882,8 @@ export async function mountHomeLensScene(
       untrackFullFrameTarget = null;
       fullFrameTarget?.dispose();
       fullFrameTarget = null;
+      fullFrameTargetWarm = false;
+      fullFrameProgramWarm = false;
       fullFrameMaterial?.dispose();
       fullFrameMaterial = null;
       fullFrameQuadGeometry?.dispose();
@@ -941,7 +971,7 @@ export async function mountHomeLensScene(
 
   // Boot live 3D studio portal cleanly; iris stays shut until first live StudioWorld frame renders.
   livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
-    .then(portal => {
+    .then(async portal => {
       if (disposed || signal.aborted) {
         portal.dispose();
         return undefined;
@@ -949,6 +979,12 @@ export async function mountHomeLensScene(
       livePortal = portal;
       livePortal.setRoom(currentCyclePage);
       livePortal.renderPortal(0, webgl.elapsed, true);
+      try {
+        await transitionController.prewarmTransitionResources(PREVIEW_TO_ROOM[currentCyclePage]);
+      } catch (error) {
+        console.error('The homepage transition could not prewarm destination resources.', error);
+      }
+      if (!disposed) options.onTransitionResourcesReady?.();
       if (!firstPortalRendered) {
         firstPortalRendered = true;
         perfMark('mybi:first-portal-render');
@@ -969,6 +1005,7 @@ export async function mountHomeLensScene(
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
         console.warn('Live water-drop portal unavailable; keeping iris closed.', error);
       }
+      if (!disposed) options.onTransitionResourcesReady?.();
       return undefined;
     });
 
