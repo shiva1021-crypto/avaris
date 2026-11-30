@@ -1,4 +1,5 @@
 import type { StudioRoomId } from '../digitalScene/config';
+import type { TransitionDiagnosticsSnapshot } from '../transitions/types';
 import type { StudioWebGLController } from '../webgl/types';
 import { createStudioWorld } from './StudioWorld';
 import type { StudioWorld, StudioWorldDiagnostics } from './types';
@@ -15,6 +16,9 @@ declare global {
     __MYBI_DEV__?: {
       getDiagnostics: () => StudioWorldDiagnostics | null;
       getWebGLStats: () => ReturnType<StudioWebGLController['getStats']> | null;
+      getTransitionDiagnostics?: () => TransitionDiagnosticsSnapshot | null;
+      scrubTransition?: (progress: number) => void;
+      replayTransition?: () => void;
     };
   }
 }
@@ -22,6 +26,7 @@ declare global {
 function updateDevGlobals() {
   if (!import.meta.env.DEV) return;
   window.__MYBI_DEV__ = {
+    ...window.__MYBI_DEV__,
     getDiagnostics: () => activeWorld?.getDiagnostics() ?? null,
     getWebGLStats: () => activeWebGL?.getStats() ?? null,
   };

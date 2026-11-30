@@ -7,8 +7,14 @@ button, a { -webkit-tap-highlight-color: transparent; }
 button { font: inherit; color: inherit; cursor: pointer; }
 a { color: inherit; text-decoration: none; }
 button:focus-visible, a:focus-visible { outline: 2px solid #9bb4c8; outline-offset: 7px; }
-.homepage { position: relative; width: 100%; height: 100svh; min-height: 580px; overflow: hidden; isolation: isolate; background: #040507; }
-.studio-webgl-root, .studio-webgl-park { display: none; }
+.homepage { position: relative; z-index: 1; width: 100%; height: 100svh; min-height: 580px; overflow: hidden; isolation: isolate; background: #040507; }
+.homepage.is-ready,
+.homepage.is-ready .home-lens-hero,
+.homepage.is-ready .home-environment { background: transparent; }
+.studio-webgl-root { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; transform-origin: 50% 48%; will-change: transform, opacity, filter; }
+.studio-webgl-stage { width: 100%; height: 100%; }
+.studio-webgl-stage[data-parked='true'] { display: none; }
+.studio-webgl-stage > canvas { display: block; width: 100%; height: 100%; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .studio-background { position: absolute; inset: 0; z-index: -1; background: #0a0a0a; }
 .studio-atmosphere { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; contain: strict; }
 .studio-curtains, .studio-smoke { position: absolute; inset: 0; width: 100%; height: 100%; }

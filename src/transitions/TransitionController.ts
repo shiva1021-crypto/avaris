@@ -1,0 +1,710 @@
+import * as THREE from 'three';
+import { RenderPipeline } from '../digitalExperience/core/RenderPipeline';
+import { digitalSceneConfig, type StudioRoomId } from '../digitalScene/config';
+import type { PreviewId } from '../homeLens/assets';
+import type { StudioWorld } from '../studioWorld/types';
+import type { StudioWebGLController } from '../webgl/types';
+import {
+  buildDestinationPose,
+  captureCameraPose,
+  computeApertureViewportCoverage,
+  computeApproachStopZ,
+  interpolateCameraPose,
+  measureApertureWorldGeometry,
+  type LensApertureRefs,
+} from './LensPortalTransition';
+import type { Phase4CompositeHook } from './shaders/portalComposite';
+import type {
+  CameraPose,
+  Phase4CompositeHookParams,
+  ProjectedApertureMetrics,
+  TransitionDiagnosticsSnapshot,
+  TransitionPhase,
+} from './types';
+
+export interface TransitionStartRequest {
+  previewId: PreviewId;
+  roomId: StudioRoomId;
+  targetPath: string;
+  portalCamera: THREE.PerspectiveCamera;
+  homeCamera: THREE.PerspectiveCamera;
+  prepareRoute: () => Promise<void>;
+  onCommitRoute: (targetPath: string) => void;
+  onFailed?: () => void;
+}
+
+export interface ClaimedTransitionHandoff {
+  pipeline: RenderPipeline;
+  roomId: StudioRoomId;
+  camera: THREE.PerspectiveCamera;
+  remainingSeconds: number;
+  currentProgress: number;
+}
+
+export interface TransitionFrameOutput {
+  phase: TransitionPhase;
+  progress: number;
+  u: number;
+  lensAlignAlpha: number;
+  irisOpenAlpha: number;
+  cameraPushAlpha: number;
+  stopZ: number;
+  detailZoom: number;
+  projectionAlignment: number;
+  colorBlend: number;
+  portalRenderNeeded: boolean;
+  crossoverScreenRenderOnly: boolean;
+  transitionCamera: THREE.PerspectiveCamera;
+  destinationTexture: THREE.Texture | null;
+  drawingBufferWidth: number;
+  drawingBufferHeight: number;
+  metrics: ProjectedApertureMetrics | null;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function easeInOutQuart(t: number): number {
+  return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+}
+
+export class TransitionController {
+  private readonly webgl: StudioWebGLController;
+  private readonly studioWorld: StudioWorld;
+  private readonly mobile: boolean;
+
+  private state: TransitionPhase = 'IDLE';
+  private durationSeconds = 1.8;
+  private transitionElapsed = 0;
+  private progress = 0;
+  private scrubProgress: number | null = null;
+
+  private lockedPreviewId: PreviewId | null = null;
+  private lockedRoomId: StudioRoomId | null = null;
+  private lockedPath: string | null = null;
+
+  private homeStartPose: CameraPose | null = null;
+  private portalStartPose: CameraPose | null = null;
+  private destinationTargetPose: CameraPose | null = null;
+  private currentTransitionPose: CameraPose | null = null;
+  private homeCameraFov = 40;
+
+  private readonly transitionCamera = new THREE.PerspectiveCamera(
+    42,
+    1,
+    digitalSceneConfig.camera.near,
+    digitalSceneConfig.camera.far,
+  );
+
+  private pipeline: RenderPipeline | null = null;
+  private destinationTarget: THREE.WebGLRenderTarget | null = null;
+  private untrackDestinationTarget: (() => void) | null = null;
+  private unsubscribeForeground: (() => void) | null = null;
+
+  private drawingBufferWidth = 1;
+  private drawingBufferHeight = 1;
+  private cssWidth = 1;
+  private cssHeight = 1;
+  private pixelRatio = 1;
+  private renderTargetReallocations = 0;
+
+  private lastFrameDurationMs = 0;
+  private routeCommitFrame: number | null = null;
+  private firstDestinationFrame: number | null = null;
+  private lastCameraVelocity = 0;
+  private lastMetrics: ProjectedApertureMetrics | null = null;
+  private lastProjectionAlignment = 0;
+  private lastColorBlend = 0;
+
+  private onCommitRoute: ((path: string) => void) | null = null;
+  private routeCommitted = false;
+  private handoffClaimed = false;
+  private disposed = false;
+  private activeSessionToken = 0;
+
+  private readonly phase4Hooks = new Set<Phase4CompositeHook>();
+  private replayCallback: (() => void) | null = null;
+
+  constructor(webgl: StudioWebGLController, studioWorld: StudioWorld, mobile: boolean) {
+    this.webgl = webgl;
+    this.studioWorld = studioWorld;
+    this.mobile = mobile;
+    this.syncDrawingBufferSize();
+  }
+
+  getPhase(): TransitionPhase {
+    return this.state;
+  }
+
+  isActive(): boolean {
+    return (
+      this.state === 'PREPARING' ||
+      this.state === 'APPROACH' ||
+      this.state === 'CROSSOVER' ||
+      this.state === 'SETTLING'
+    );
+  }
+
+  isLockedForExplore(): boolean {
+    return this.state !== 'IDLE' && this.state !== 'DESTINATION';
+  }
+
+  getLockedDestinationPath(): string | null {
+    return this.lockedPath;
+  }
+
+  getTransitionCamera(): THREE.PerspectiveCamera {
+    return this.transitionCamera;
+  }
+
+  getLastColorBlend(): number {
+    return this.lastColorBlend;
+  }
+
+  getDuration(): number {
+    return this.durationSeconds;
+  }
+
+  setDuration(seconds: number) {
+    this.durationSeconds = Math.max(0.2, seconds);
+  }
+
+  registerPhase4Hook(hook: Phase4CompositeHook): () => void {
+    this.phase4Hooks.add(hook);
+    return () => {
+      this.phase4Hooks.delete(hook);
+    };
+  }
+
+  setReplayHandler(handler: (() => void) | null) {
+    this.replayCallback = handler;
+  }
+
+  private syncDrawingBufferSize() {
+    const size = new THREE.Vector2();
+    this.webgl.renderer.getDrawingBufferSize(size);
+    this.drawingBufferWidth = Math.max(1, size.x);
+    this.drawingBufferHeight = Math.max(1, size.y);
+    this.pixelRatio = this.webgl.renderer.getPixelRatio();
+    this.cssWidth = Math.max(1, Math.round(this.drawingBufferWidth / Math.max(0.5, this.pixelRatio)));
+    this.cssHeight = Math.max(1, Math.round(this.drawingBufferHeight / Math.max(0.5, this.pixelRatio)));
+  }
+
+  resize(width: number, height: number, pixelRatio: number) {
+    if (this.disposed) return;
+    this.cssWidth = Math.max(1, width);
+    this.cssHeight = Math.max(1, height);
+    this.pixelRatio = pixelRatio;
+
+    const targetW = Math.max(1, Math.round(this.cssWidth * pixelRatio));
+    const targetH = Math.max(1, Math.round(this.cssHeight * pixelRatio));
+    this.drawingBufferWidth = targetW;
+    this.drawingBufferHeight = targetH;
+
+    if (this.destinationTarget && (this.destinationTarget.width !== targetW || this.destinationTarget.height !== targetH)) {
+      this.destinationTarget.setSize(targetW, targetH);
+      this.renderTargetReallocations += 1;
+    }
+
+    if (this.pipeline) {
+      this.pipeline.resize(this.cssWidth, this.cssHeight, pixelRatio);
+    }
+
+    if (this.lockedRoomId) {
+      const narrow = this.cssWidth < 768 || this.mobile;
+      const dest = buildDestinationPose(this.lockedRoomId, this.cssWidth / this.cssHeight, narrow);
+      this.destinationTargetPose = dest.pose;
+    }
+  }
+
+  private ensureDestinationTargetAndPipeline() {
+    const targetW = Math.max(1, Math.round(this.cssWidth * this.pixelRatio));
+    const targetH = Math.max(1, Math.round(this.cssHeight * this.pixelRatio));
+    this.drawingBufferWidth = targetW;
+    this.drawingBufferHeight = targetH;
+
+    if (!this.destinationTarget) {
+      this.destinationTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      this.destinationTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      this.untrackDestinationTarget = this.webgl.trackRenderTarget(this.destinationTarget);
+      this.renderTargetReallocations += 1;
+    } else if (this.destinationTarget.width !== targetW || this.destinationTarget.height !== targetH) {
+      this.destinationTarget.setSize(targetW, targetH);
+      this.renderTargetReallocations += 1;
+    }
+
+    if (!this.pipeline) {
+      this.pipeline = new RenderPipeline(this.webgl.renderer, {
+        mobile: this.mobile,
+        floorY: digitalSceneConfig.floor.y,
+        reflectionMaterial: this.studioWorld.room.floorMaterial,
+        reflectionExclusions: this.studioWorld.room.reflectionExclusions,
+        trackRenderTarget: target => this.webgl.trackRenderTarget(target),
+      });
+      this.studioWorld.getCleanForegroundRoots().forEach(root => this.pipeline?.addCleanForeground(root));
+      this.unsubscribeForeground = this.studioWorld.onForegroundLoaded(root => {
+        this.pipeline?.addCleanForeground(root);
+      });
+    }
+    this.pipeline.resize(this.cssWidth, this.cssHeight, this.pixelRatio);
+  }
+
+  private releaseTransientTargets() {
+    this.untrackDestinationTarget?.();
+    this.untrackDestinationTarget = null;
+    this.destinationTarget?.dispose();
+    this.destinationTarget = null;
+  }
+
+  private disposeOwnedPipelineIfUnclaimed() {
+    this.unsubscribeForeground?.();
+    this.unsubscribeForeground = null;
+    if (this.pipeline && !this.handoffClaimed) {
+      this.pipeline.dispose();
+    }
+    this.pipeline = null;
+  }
+
+  async startTransition(request: TransitionStartRequest): Promise<void> {
+    if (this.disposed || this.isLockedForExplore()) return;
+
+    const sessionToken = ++this.activeSessionToken;
+    this.state = 'PREPARING';
+    this.progress = 0;
+    this.transitionElapsed = 0;
+    this.scrubProgress = null;
+    this.routeCommitted = false;
+    this.handoffClaimed = false;
+    this.routeCommitFrame = null;
+    this.firstDestinationFrame = null;
+
+    this.lockedPreviewId = request.previewId;
+    this.lockedRoomId = request.roomId;
+    this.lockedPath = request.targetPath;
+    this.onCommitRoute = request.onCommitRoute;
+
+    this.syncDrawingBufferSize();
+    this.homeStartPose = captureCameraPose(request.homeCamera);
+    this.homeCameraFov = request.homeCamera.fov;
+    this.portalStartPose = captureCameraPose(request.portalCamera);
+
+    const aspect = this.cssWidth / Math.max(1, this.cssHeight);
+    const narrow = this.cssWidth < 768 || this.mobile;
+    const dest = buildDestinationPose(request.roomId, aspect, narrow);
+    this.destinationTargetPose = dest.pose;
+    this.transitionCamera.copy(request.portalCamera);
+    this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+
+    try {
+      this.ensureDestinationTargetAndPipeline();
+      await Promise.all([
+        this.studioWorld.ensureRoomReady(request.roomId),
+        request.prepareRoute(),
+      ]);
+      if (this.disposed || sessionToken !== this.activeSessionToken) return;
+
+      // Pre-compile destination pipeline shaders before camera movement begins.
+      this.studioWorld.prepareRender('destination', request.roomId, 0);
+      this.pipeline?.setEffectScales({ bloomScale: 0.2, vignetteScale: 0.12 });
+      await this.webgl.renderer.compileAsync(this.studioWorld.scene, this.transitionCamera);
+      // Restore portal state cleanly before first transition frame.
+      this.studioWorld.prepareRender('portal', request.roomId);
+
+      if (this.disposed || sessionToken !== this.activeSessionToken) return;
+
+      if (this.webgl.reducedMotion) {
+        // Reduced motion: immediate deterministic crossover with zero intense camera flight.
+        this.progress = 1;
+        this.transitionElapsed = this.durationSeconds;
+        interpolateCameraPose(this.portalStartPose, this.destinationTargetPose, 1, this.transitionCamera);
+        this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+        this.studioWorld.prepareRender('destination', request.roomId);
+        this.pipeline?.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+        this.state = 'CROSSOVER';
+        this.commitRouteNow();
+        return;
+      }
+
+      this.state = 'APPROACH';
+    } catch (error) {
+      if (this.disposed || sessionToken !== this.activeSessionToken) return;
+      console.error('Portal transition preparation failed; returning to homepage.', error);
+      this.cancelToIdle();
+      request.onFailed?.();
+    }
+  }
+
+  private commitRouteNow() {
+    if (this.routeCommitted || !this.lockedPath) return;
+    this.routeCommitted = true;
+    this.routeCommitFrame = this.webgl.frameIndex;
+    this.onCommitRoute?.(this.lockedPath);
+  }
+
+  stepHomeTransition(
+    delta: number,
+    globalElapsed: number,
+    homeCamera: THREE.PerspectiveCamera,
+    apertureRefs: LensApertureRefs,
+  ): TransitionFrameOutput {
+    const startMs = performance.now();
+
+    if (this.state === 'PREPARING') {
+      return {
+        phase: this.state,
+        progress: 0,
+        u: 0,
+        lensAlignAlpha: 0,
+        irisOpenAlpha: 0,
+        cameraPushAlpha: 0,
+        stopZ: homeCamera.position.z,
+        detailZoom: 0,
+        projectionAlignment: 0,
+        colorBlend: 0,
+        portalRenderNeeded: true,
+        crossoverScreenRenderOnly: false,
+        transitionCamera: this.transitionCamera,
+        destinationTexture: this.destinationTarget?.texture ?? null,
+        drawingBufferWidth: this.drawingBufferWidth,
+        drawingBufferHeight: this.drawingBufferHeight,
+        metrics: this.lastMetrics,
+      };
+    }
+
+    if (this.state === 'CROSSOVER') {
+      // Destination pipeline draws full screen while React settles synchronous mount.
+      if (this.destinationTargetPose) {
+        interpolateCameraPose(
+          this.portalStartPose!,
+          this.destinationTargetPose,
+          1,
+          this.transitionCamera,
+        );
+      }
+      this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+      this.studioWorld.prepareRender('destination', this.lockedRoomId ?? 'marketing');
+      this.pipeline?.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+      this.commitRouteNow();
+      return {
+        phase: this.state,
+        progress: this.progress,
+        u: this.progress,
+        lensAlignAlpha: 1,
+        irisOpenAlpha: 1,
+        cameraPushAlpha: 1,
+        stopZ: homeCamera.position.z,
+        detailZoom: 1,
+        projectionAlignment: 1,
+        colorBlend: 1,
+        portalRenderNeeded: false,
+        crossoverScreenRenderOnly: true,
+        transitionCamera: this.transitionCamera,
+        destinationTexture: this.destinationTarget?.texture ?? null,
+        drawingBufferWidth: this.drawingBufferWidth,
+        drawingBufferHeight: this.drawingBufferHeight,
+        metrics: this.lastMetrics,
+      };
+    }
+
+    // APPROACH progression (0 -> 0.90 over 0..durationSeconds * 0.90)
+    if (this.scrubProgress !== null) {
+      this.progress = this.scrubProgress;
+      this.transitionElapsed = this.scrubProgress * this.durationSeconds;
+    } else {
+      this.transitionElapsed += delta;
+      this.progress = Math.min(0.9, this.transitionElapsed / this.durationSeconds);
+    }
+
+    const u = this.progress;
+    const lensAlignAlpha = smoothstep(0, 0.22, u);
+    const irisOpenAlpha = smoothstep(0, 0.2, u);
+    const cameraPushAlpha = easeInOutQuart(smoothstep(0.08, 0.88, u));
+    const camSyncAlpha = smoothstep(0.08, 0.72, u);
+
+    const detailZoom = smoothstep(0.04, 0.56, u);
+    const projectionAlignment = smoothstep(0.1, 0.68, u);
+    const colorBlend = smoothstep(0.18, 0.64, u);
+    this.lastProjectionAlignment = projectionAlignment;
+    this.lastColorBlend = colorBlend;
+
+    // Synchronize portal -> destination studio camera continuously.
+    if (this.portalStartPose && this.destinationTargetPose) {
+      interpolateCameraPose(
+        this.portalStartPose,
+        this.destinationTargetPose,
+        camSyncAlpha,
+        this.transitionCamera,
+      );
+      this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+    }
+
+    // Compute exact real-world aperture radius & non-clipping stop Z for current aspect/FOV.
+    const aperture = measureApertureWorldGeometry(apertureRefs);
+    const stopZ = computeApproachStopZ(
+      aperture.center.z,
+      aperture.frontBezelWorldZ,
+      aperture.worldRadius,
+      this.homeCameraFov,
+      homeCamera.aspect,
+      homeCamera.near,
+    );
+
+    const startPose = this.homeStartPose!;
+    const prevZ = homeCamera.position.z;
+    homeCamera.position.set(
+      THREE.MathUtils.lerp(startPose.position[0], aperture.center.x, cameraPushAlpha),
+      THREE.MathUtils.lerp(startPose.position[1], aperture.center.y, cameraPushAlpha),
+      THREE.MathUtils.lerp(startPose.position[2], stopZ, cameraPushAlpha),
+    );
+    homeCamera.lookAt(aperture.center.x, aperture.center.y, aperture.center.z);
+    homeCamera.updateMatrixWorld(true);
+    this.lastCameraVelocity = delta > 0 ? Math.abs(homeCamera.position.z - prevZ) / delta : 0;
+
+    const metrics = computeApertureViewportCoverage(
+      aperture.center,
+      aperture.normal,
+      aperture.worldRadius,
+      homeCamera,
+    );
+    metrics.frontBezelWorldZ = aperture.frontBezelWorldZ;
+    this.lastMetrics = metrics;
+
+    // Render aligned destination RenderPipeline pass into transition target during crossover ramp.
+    if (colorBlend > 0.001 && this.pipeline && this.destinationTarget && this.lockedRoomId) {
+      const reflectionMix = smoothstep(0.18, 0.78, u);
+      const baseReflection = 1.5 * reflectionMix;
+      const bloomScale = THREE.MathUtils.lerp(0.2, 1.0, smoothstep(0.18, 0.76, u));
+      const vignetteScale = THREE.MathUtils.lerp(0.1, 1.0, smoothstep(0.18, 0.76, u));
+
+      this.studioWorld.prepareRender('destination', this.lockedRoomId, baseReflection);
+      this.pipeline.setEffectScales({ bloomScale, vignetteScale });
+      this.pipeline.render(
+        this.studioWorld.scene,
+        this.transitionCamera,
+        globalElapsed,
+        this.destinationTarget,
+      );
+      this.studioWorld.recordDestinationRender();
+    }
+
+    // Notify Phase 4 extensibility hooks.
+    if (this.phase4Hooks.size > 0) {
+      const params: Phase4CompositeHookParams = {
+        progress: u,
+        projectedLensCenter: metrics.projectedCenterUv,
+        apertureCoverage: metrics.apertureCoverage,
+        cameraVelocity: this.lastCameraVelocity,
+        drawingBufferResolution: {
+          width: this.drawingBufferWidth,
+          height: this.drawingBufferHeight,
+        },
+        destinationTexture: this.destinationTarget?.texture ?? null,
+        direction: 'forward',
+      };
+      this.phase4Hooks.forEach(hook => hook(params));
+    }
+
+    if (
+      this.scrubProgress === null &&
+      u >= 0.86 &&
+      ((metrics.allCornersCovered && metrics.apertureCoverage >= 1.02) || u >= 0.9)
+    ) {
+      this.state = 'CROSSOVER';
+      this.commitRouteNow();
+    }
+
+    this.lastFrameDurationMs = performance.now() - startMs;
+
+    return {
+      phase: this.state,
+      progress: u,
+      u,
+      lensAlignAlpha,
+      irisOpenAlpha,
+      cameraPushAlpha,
+      stopZ,
+      detailZoom,
+      projectionAlignment,
+      colorBlend,
+      portalRenderNeeded: colorBlend < 0.999,
+      crossoverScreenRenderOnly: this.state === 'CROSSOVER',
+      transitionCamera: this.transitionCamera,
+      destinationTexture: this.destinationTarget?.texture ?? null,
+      drawingBufferWidth: this.drawingBufferWidth,
+      drawingBufferHeight: this.drawingBufferHeight,
+      metrics,
+    };
+  }
+
+  renderCrossoverToScreen(globalElapsed: number) {
+    if (!this.pipeline || !this.lockedRoomId) return;
+    this.studioWorld.prepareRender('destination', this.lockedRoomId);
+    this.pipeline.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+    this.pipeline.render(this.studioWorld.scene, this.transitionCamera, globalElapsed, null);
+    this.studioWorld.recordDestinationRender();
+  }
+
+  claimHandoff(requestedRoomId: StudioRoomId): ClaimedTransitionHandoff | null {
+    if (
+      this.disposed ||
+      !this.pipeline ||
+      this.handoffClaimed ||
+      (this.state !== 'CROSSOVER' && this.state !== 'APPROACH') ||
+      this.lockedRoomId !== requestedRoomId
+    ) {
+      return null;
+    }
+
+    this.handoffClaimed = true;
+    this.unsubscribeForeground?.();
+    this.unsubscribeForeground = null;
+    this.releaseTransientTargets();
+
+    const claimedPipeline = this.pipeline;
+    this.pipeline = null;
+    claimedPipeline.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
+
+    this.firstDestinationFrame = this.webgl.frameIndex;
+    this.state = this.webgl.reducedMotion ? 'DESTINATION' : 'SETTLING';
+
+    const remainingSeconds = this.webgl.reducedMotion
+      ? 0
+      : Math.max(0.08, (1 - this.progress) * this.durationSeconds);
+
+    return {
+      pipeline: claimedPipeline,
+      roomId: requestedRoomId,
+      camera: this.transitionCamera.clone(),
+      remainingSeconds,
+      currentProgress: this.progress,
+    };
+  }
+
+  advanceSettling(delta: number) {
+    if (this.state !== 'SETTLING') return;
+    this.transitionElapsed += delta;
+    this.progress = Math.min(1, this.transitionElapsed / this.durationSeconds);
+    if (this.progress >= 1) {
+      this.state = 'DESTINATION';
+    }
+  }
+
+  completeDestinationImmediate() {
+    this.progress = 1;
+    this.state = 'DESTINATION';
+  }
+
+  scrubTo(progress: number) {
+    if (!import.meta.env.DEV || !this.isActive()) return;
+    this.scrubProgress = Math.max(0, Math.min(0.9, progress));
+    this.webgl.renderImmediate('home');
+  }
+
+  replay() {
+    if (!import.meta.env.DEV) return;
+    this.scrubProgress = null;
+    this.replayCallback?.();
+  }
+
+  cancelToIdle() {
+    this.activeSessionToken += 1;
+    this.state = 'IDLE';
+    this.progress = 0;
+    this.transitionElapsed = 0;
+    this.scrubProgress = null;
+    this.lockedPreviewId = null;
+    this.lockedRoomId = null;
+    this.lockedPath = null;
+    this.routeCommitted = false;
+    this.onCommitRoute = null;
+    this.releaseTransientTargets();
+    this.disposeOwnedPipelineIfUnclaimed();
+  }
+
+  getDiagnostics(): TransitionDiagnosticsSnapshot {
+    const stats = this.webgl.getStats();
+    const worldDiag = this.studioWorld.getDiagnostics();
+    return {
+      state: this.state,
+      progress: this.progress,
+      elapsedTransitionTime: this.transitionElapsed,
+      lockedPreviewId: this.lockedPreviewId,
+      lockedRoomId: this.lockedRoomId,
+      lockedPath: this.lockedPath,
+      portalCameraPose: this.portalStartPose,
+      destinationCameraPose: this.destinationTargetPose,
+      currentTransitionCameraPose: this.currentTransitionPose,
+      homeCameraFov: this.homeCameraFov,
+      portalFov: this.transitionCamera.fov,
+      projectionAlignment: this.lastProjectionAlignment,
+      colorBlend: this.lastColorBlend,
+      apertureCoverage: this.lastMetrics?.apertureCoverage ?? 0,
+      projectedLensCenter: this.lastMetrics?.projectedCenterUv ?? { x: 0.5, y: 0.5 },
+      activeTargetDimensions: this.destinationTarget
+        ? { width: this.destinationTarget.width, height: this.destinationTarget.height }
+        : this.pipeline?.getDimensions() ?? null,
+      renderTargetReallocations: this.renderTargetReallocations,
+      worldUuid: worldDiag.sharedSceneUuid,
+      globeUuid: worldDiag.globeUuid,
+      canvasElement: this.webgl.canvas,
+      rendererCreationCount: stats.rendererCreations,
+      lastFrameDurationMs: this.lastFrameDurationMs,
+      routeCommitFrame: this.routeCommitFrame,
+      firstDestinationFrame: this.firstDestinationFrame,
+    };
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.activeSessionToken += 1;
+    this.releaseTransientTargets();
+    this.disposeOwnedPipelineIfUnclaimed();
+    this.phase4Hooks.clear();
+    this.replayCallback = null;
+  }
+}
+
+const controllers = new WeakMap<StudioWebGLController, TransitionController>();
+
+export function acquireTransitionController(
+  webgl: StudioWebGLController,
+  studioWorld: StudioWorld,
+  mobile: boolean,
+): TransitionController {
+  const existing = controllers.get(webgl);
+  if (existing) return existing;
+
+  const controller = new TransitionController(webgl, studioWorld, mobile);
+  controllers.set(webgl, controller);
+  webgl.registerCleanup(() => {
+    controllers.delete(webgl);
+    controller.dispose();
+  });
+
+  if (import.meta.env.DEV) {
+    window.__MYBI_DEV__ = {
+      ...window.__MYBI_DEV__!,
+      getTransitionDiagnostics: () => controller.getDiagnostics(),
+      scrubTransition: (p: number) => controller.scrubTo(p),
+      replayTransition: () => controller.replay(),
+    };
+  }
+
+  return controller;
+}
+
+export function getExistingTransitionController(
+  webgl: StudioWebGLController,
+): TransitionController | null {
+  return controllers.get(webgl) ?? null;
+}

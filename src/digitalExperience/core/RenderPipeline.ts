@@ -144,9 +144,37 @@ export class RenderPipeline {
     if (!this.cleanForeground.includes(object)) this.cleanForeground.push(object);
   }
 
+  getDimensions() {
+    return { width: this.width, height: this.height };
+  }
+
+  setEffectScales(options: {
+    bloomScale?: number;
+    vignetteScale?: number;
+    distortionScale?: number;
+    grainScale?: number;
+  }) {
+    if (options.bloomScale !== undefined) {
+      this.compositeMaterial.uniforms.uBloomStrength.value = 0.92 * options.bloomScale;
+    }
+    if (options.vignetteScale !== undefined) {
+      this.compositeMaterial.uniforms.uVignetteStrength.value = 0.22 * options.vignetteScale;
+    }
+    if (options.distortionScale !== undefined) {
+      this.compositeMaterial.uniforms.uDistortion.value = 0.006 * options.distortionScale;
+    }
+    if (options.grainScale !== undefined) {
+      this.compositeMaterial.uniforms.uGrain.value = 0.006 * options.grainScale;
+    }
+  }
+
   resize(width: number, height: number, pixelRatio: number) {
-    this.width = Math.max(1, Math.round(width * pixelRatio));
-    this.height = Math.max(1, Math.round(height * pixelRatio));
+    const nextWidth = Math.max(1, Math.round(width * pixelRatio));
+    const nextHeight = Math.max(1, Math.round(height * pixelRatio));
+    if (this.width === nextWidth && this.height === nextHeight) return;
+
+    this.width = nextWidth;
+    this.height = nextHeight;
     const reflectionScale = this.mobile ? 0.35 : 0.5;
     const bloomScale = this.mobile ? 0.22 : 0.32;
     this.reflectionWidth = Math.max(1, Math.round(this.width * reflectionScale));
@@ -225,7 +253,12 @@ export class RenderPipeline {
     this.reflectionMaterial.setReflectionMatrix(this.reflectionMatrix);
   }
 
-  render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, elapsed: number) {
+  render(
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    elapsed: number,
+    outputTarget: THREE.WebGLRenderTarget | null = null,
+  ) {
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
     const previousScissorTest = this.renderer.getScissorTest();
@@ -286,7 +319,7 @@ export class RenderPipeline {
       this.compositeMaterial.uniforms.uScene.value = this.sceneTarget.texture;
       this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
       this.compositeMaterial.uniforms.uTime.value = elapsed;
-      this.renderPass(this.compositeMaterial, null);
+      this.renderPass(this.compositeMaterial, outputTarget);
 
       this.cleanForeground.forEach((object, index) => {
         object.visible = foregroundVisibility[index];
@@ -299,7 +332,7 @@ export class RenderPipeline {
         scene.background = null;
         this.renderer.autoClear = false;
         this.renderer.toneMappingExposure = 1;
-        this.renderer.setRenderTarget(null);
+        this.renderer.setRenderTarget(outputTarget);
         this.renderer.clearDepth();
         visibleForeground.forEach(foreground => {
           scene.children.forEach(child => {

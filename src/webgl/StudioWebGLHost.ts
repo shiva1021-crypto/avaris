@@ -17,6 +17,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const canvas = document.createElement('canvas');
   canvas.dataset.engine = 'three.js r182 · MYBI persistent';
   canvas.setAttribute('aria-hidden', 'true');
+  parkElement.dataset.parked = 'true';
   parkElement.appendChild(canvas);
 
   const renderer = new THREE.WebGLRenderer({
@@ -52,6 +53,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const resizeObserver = new ResizeObserver(() => {
     resizeActiveScene();
   });
+  resizeObserver.observe(parkElement);
 
   function updateCanvasTelemetry() {
     canvas.dataset.rendererCreations = String(rendererCreations);
@@ -107,9 +109,9 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     const activeScene = scenes.get(activeSceneId);
     if (!activeScene) return;
 
-    const bounds = activeScene.hostElement.getBoundingClientRect();
-    const width = Math.max(1, Math.round(bounds.width));
-    const height = Math.max(1, Math.round(bounds.height));
+    const bounds = parkElement.getBoundingClientRect();
+    const width = Math.max(1, Math.round(bounds.width || window.innerWidth));
+    const height = Math.max(1, Math.round(bounds.height || window.innerHeight));
     const narrow = width < 768 || mobileMedia.matches;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, activeScene.dprCap(narrow));
 
@@ -156,22 +158,21 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   }
 
   function mountCanvasToScene(scene: StudioWebGLSceneRegistration | null) {
-    resizeObserver.disconnect();
+    // Keep <canvas> permanently mounted inside the persistent root stage so
+    // route switches and optical crossover never reparent the DOM element.
+    if (canvas.parentElement !== parkElement) {
+      parkElement.appendChild(canvas);
+    }
     if (!scene) {
+      parkElement.dataset.parked = 'true';
       canvas.removeAttribute('style');
       canvas.className = '';
-      if (canvas.parentElement !== parkElement) {
-        parkElement.appendChild(canvas);
-      }
       return;
     }
 
+    parkElement.dataset.parked = 'false';
     canvas.removeAttribute('style');
     canvas.className = scene.canvasClassName;
-    if (canvas.parentElement !== scene.hostElement) {
-      scene.hostElement.prepend(canvas);
-    }
-    resizeObserver.observe(scene.hostElement);
   }
 
   function activateScene(id: StudioWebGLSceneId | null) {

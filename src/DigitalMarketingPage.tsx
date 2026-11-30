@@ -298,7 +298,7 @@ export default function DigitalMarketingPage({
         return;
       }
 
-      gsap.fromTo('.digital-hero-fade',
+      gsap.fromTo(['.digital-hero-fade', '[data-studio-webgl-root]'],
         { opacity: 1, scale: 1, filter: 'blur(0px)' },
         {
           opacity: 0.28,
@@ -486,7 +486,7 @@ export default function DigitalMarketingPage({
       ? `${activeMeta.pageTitle} studio environment ready.`
       : 'The cinematic studio environment could not load. A static studio view is shown.';
 
-  return <main ref={page} className={`digital-marketing-page digital-room--${room} digital-settled--${settledRoom} has-scroll-content ${turning ? `is-turning turn-${turnDirection}` : ''}`}>
+  return <main ref={page} className={`digital-marketing-page ${status === 'ready' ? 'digital-marketing-page--canvas-ready' : ''} digital-room--${room} digital-settled--${settledRoom} has-scroll-content ${turning ? `is-turning turn-${turnDirection}` : ''}`}>
     <section className="digital-hero" aria-label="Business Marketing interactive studio">
       <div className="digital-hero-fade digital-environment" aria-hidden="true" />
       <div className="digital-hero-fade digital-atmosphere" aria-hidden="true" />

@@ -14,11 +14,17 @@ export const PREVIEW_TO_ROOM: Record<PreviewId, StudioRoomId> = {
 
 export interface LiveStudioPortal {
   readonly texture: THREE.Texture;
+  readonly camera: THREE.PerspectiveCamera;
   readonly isReady: () => boolean;
   readonly hasRoomReady: (id: PreviewId) => boolean;
   setRoom(id: PreviewId): void;
   setPointer(nx: number, ny: number): void;
-  renderPortal(delta: number, elapsed: number, forceHighRate?: boolean): void;
+  renderPortal(
+    delta: number,
+    elapsed: number,
+    forceHighRate?: boolean,
+    overrideCamera?: THREE.PerspectiveCamera,
+  ): void;
   dispose(): void;
 }
 
@@ -59,6 +65,7 @@ export async function createLiveStudioPortal(
     portalTarget.dispose();
     return {
       texture: portalTarget.texture,
+      camera: portalCamera,
       isReady: () => false,
       hasRoomReady: () => false,
       setRoom() {},
@@ -74,6 +81,7 @@ export async function createLiveStudioPortal(
 
   return {
     texture: portalTarget.texture,
+    camera: portalCamera,
     isReady: () => studioWorld.hasRoomReady('marketing'),
     hasRoomReady(id: PreviewId) {
       return studioWorld.hasRoomReady(PREVIEW_TO_ROOM[id]);
@@ -92,7 +100,12 @@ export async function createLiveStudioPortal(
       pointerX = nx;
       pointerY = ny;
     },
-    renderPortal(delta: number, elapsed: number, forceHighRate = false) {
+    renderPortal(
+      delta: number,
+      elapsed: number,
+      forceHighRate = false,
+      overrideCamera?: THREE.PerspectiveCamera,
+    ) {
       if (disposed) return;
 
       timeSinceRender += delta;
@@ -104,15 +117,30 @@ export async function createLiveStudioPortal(
       lastRenderedRoomId = activeRoomId;
 
       studioWorld.prepareRender('portal', activeRoomId);
-      applyPortalPreviewCamera(
-        portalCamera,
-        activeRoomId,
-        elapsed,
-        pointerX,
-        pointerY,
-        mobile,
-        lookAtTarget,
-      );
+      if (overrideCamera) {
+        portalCamera.position.copy(overrideCamera.position);
+        portalCamera.quaternion.copy(overrideCamera.quaternion);
+        portalCamera.aspect = 1;
+        if (Math.abs(portalCamera.fov - overrideCamera.fov) > 0.01) {
+          portalCamera.fov = overrideCamera.fov;
+        }
+        portalCamera.updateProjectionMatrix();
+        portalCamera.updateMatrixWorld(true);
+      } else {
+        if (Math.abs(portalCamera.aspect - 1) > 0.001) {
+          portalCamera.aspect = 1;
+          portalCamera.updateProjectionMatrix();
+        }
+        applyPortalPreviewCamera(
+          portalCamera,
+          activeRoomId,
+          elapsed,
+          pointerX,
+          pointerY,
+          mobile,
+          lookAtTarget,
+        );
+      }
 
       const previousTarget = renderer.getRenderTarget();
       const previousAutoClear = renderer.autoClear;

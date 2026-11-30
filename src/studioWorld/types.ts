@@ -45,7 +45,8 @@ export interface StudioWorld {
   setMotionEnabled(enabled: boolean): void;
   setPointerTarget(x: number): void;
   step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean): void;
-  prepareRender(mode: StudioWorldRenderMode, roomId?: StudioRoomId): void;
+  refreshRenderState(elapsed: number): void;
+  prepareRender(mode: StudioWorldRenderMode, roomId?: StudioRoomId, reflectionStrength?: number): void;
   getCleanForegroundRoots(): THREE.Object3D[];
   onForegroundLoaded(listener: (root: THREE.Object3D) => void): () => void;
   recordPortalRender(): void;

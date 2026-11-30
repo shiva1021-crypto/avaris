@@ -54,6 +54,9 @@ export default function HomeLensDial({
             setTransitioning(true);
             return onTransitionStartRef.current?.(path);
           },
+          onTransitionFailed: () => {
+            setTransitioning(false);
+          },
         }),
       )
       .then(handle => {

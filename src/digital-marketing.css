@@ -20,6 +20,7 @@ body:has(.digital-marketing-page) {
   --digital-stone: #9a9da0;
   position: fixed;
   inset: 0;
+  z-index: 1;
   width: 100vw;
   height: 100dvh;
   min-height: 560px;
@@ -27,6 +28,17 @@ body:has(.digital-marketing-page) {
   isolation: isolate;
   background: #040507;
   color: #e5e4e2;
+}
+
+.digital-marketing-page--canvas-ready,
+.digital-marketing-page--canvas-ready .digital-hero,
+.digital-marketing-page--canvas-ready .digital-environment,
+.digital-marketing-page--canvas-ready .digital-atmosphere {
+  background: transparent;
+}
+
+.digital-marketing-page--canvas-ready .digital-atmosphere {
+  opacity: 0;
 }
 
 .digital-marketing-page.has-scroll-content {

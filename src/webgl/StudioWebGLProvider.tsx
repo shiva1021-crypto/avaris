@@ -32,7 +32,8 @@ function cancelScheduledDispose() {
 function getOrCreateParkElement(): HTMLDivElement {
   if (!parkElement) {
     parkElement = document.createElement('div');
-    parkElement.className = 'studio-webgl-park';
+    parkElement.className = 'studio-webgl-stage';
+    parkElement.dataset.parked = 'true';
     parkElement.setAttribute('aria-hidden', 'true');
   }
   return parkElement;

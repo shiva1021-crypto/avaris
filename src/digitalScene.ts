@@ -4,6 +4,7 @@ import { RenderPipeline } from './digitalExperience/core/RenderPipeline';
 import { digitalSceneConfig, type StudioRoomId } from './digitalScene/config';
 import { applyDestinationStudioCamera } from './studioWorld/StudioWorldCamera';
 import { acquireStudioWorld } from './studioWorld/StudioWorldManager';
+import { getExistingTransitionController } from './transitions/TransitionController';
 import type { StudioWebGLController } from './webgl/types';
 
 export interface DigitalSceneController {
@@ -20,6 +21,9 @@ export async function mountDigitalScene(
   webgl: StudioWebGLController,
   initialRoom: StudioRoomId = 'marketing',
 ): Promise<DigitalSceneController> {
+  // Yield one microtask so React StrictMode's synchronous double-mount aborts
+  // pass 1 cleanly before claiming the pre-compiled transition handoff/pipeline.
+  await Promise.resolve();
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(pointer: coarse), (max-width: 767px)').matches;
@@ -27,14 +31,19 @@ export async function mountDigitalScene(
   let reducedMotion = webgl.reducedMotion;
 
   const studioWorld = acquireStudioWorld(webgl, mobile);
-  if (!studioWorld.hasRoomReady(initialRoom)) {
+  const transitionController = getExistingTransitionController(webgl);
+  const handoff = transitionController?.claimHandoff(initialRoom) ?? null;
+  if (!handoff && !studioWorld.hasRoomReady(initialRoom)) {
     await studioWorld.ensureRoomReady(initialRoom);
   }
-  if (signal.aborted) throw abortError();
+  if (signal.aborted) {
+    handoff?.pipeline.dispose();
+    throw abortError();
+  }
 
   let activeRoomId: StudioRoomId = initialRoom;
-  let camera: THREE.PerspectiveCamera | undefined;
-  let pipeline: RenderPipeline | undefined;
+  let camera: THREE.PerspectiveCamera | undefined = handoff?.camera;
+  let pipeline: RenderPipeline | undefined = handoff?.pipeline;
   let unregisterScene: (() => void) | undefined;
   let unsubscribeForeground: (() => void) | undefined;
   let cameraTween: gsap.core.Tween | undefined;
@@ -74,6 +83,7 @@ export async function mountDigitalScene(
   function updateScene(delta: number, globalElapsed: number, hostReducedMotion: boolean) {
     if (disposed || !camera) return;
     reducedMotion = hostReducedMotion;
+    transitionController?.advanceSettling(delta);
     if (finePointer && !reducedMotion && delta > 0) {
       const ease = 1 - Math.exp(-delta * 4.2);
       pointerX += (pointerTargetX - pointerX) * ease;
@@ -142,6 +152,20 @@ export async function mountDigitalScene(
     window.removeEventListener('pointerleave', onPointerLeave);
     unsubscribeForeground?.();
     pipeline?.dispose();
+    const normalizedPath = window.location.pathname.replace(/\/index\.html$/, '/').replace(/\/?$/, '/');
+    const stillInStudio =
+      normalizedPath === '/services/' ||
+      normalizedPath === '/brand-films/' ||
+      normalizedPath === '/weddings-events/' ||
+      normalizedPath === '/work/' ||
+      normalizedPath === '/about/';
+    if (
+      !stillInStudio &&
+      transitionController &&
+      (transitionController.getPhase() === 'SETTLING' || transitionController.getPhase() === 'DESTINATION')
+    ) {
+      transitionController.cancelToIdle();
+    }
     // Shared StudioWorld persists across route changes; never dispose it here.
   }
 
@@ -201,22 +225,26 @@ export async function mountDigitalScene(
   }
 
   try {
-    camera = new THREE.PerspectiveCamera(
-      digitalSceneConfig.camera.fov,
-      1,
-      digitalSceneConfig.camera.near,
-      digitalSceneConfig.camera.far,
-    );
+    if (!camera) {
+      camera = new THREE.PerspectiveCamera(
+        digitalSceneConfig.camera.fov,
+        1,
+        digitalSceneConfig.camera.near,
+        digitalSceneConfig.camera.far,
+      );
+    }
 
-    pipeline = new RenderPipeline(webgl.renderer, {
-      mobile,
-      floorY: digitalSceneConfig.floor.y,
-      reflectionMaterial: studioWorld.room.floorMaterial,
-      reflectionExclusions: studioWorld.room.reflectionExclusions,
-      trackRenderTarget: target => webgl.trackRenderTarget(target),
-    });
+    if (!pipeline) {
+      pipeline = new RenderPipeline(webgl.renderer, {
+        mobile,
+        floorY: digitalSceneConfig.floor.y,
+        reflectionMaterial: studioWorld.room.floorMaterial,
+        reflectionExclusions: studioWorld.room.reflectionExclusions,
+        trackRenderTarget: target => webgl.trackRenderTarget(target),
+      });
+      studioWorld.getCleanForegroundRoots().forEach(root => pipeline?.addCleanForeground(root));
+    }
 
-    studioWorld.getCleanForegroundRoots().forEach(root => pipeline?.addCleanForeground(root));
     unsubscribeForeground = studioWorld.onForegroundLoaded(root => {
       if (disposed) return;
       pipeline?.addCleanForeground(root);

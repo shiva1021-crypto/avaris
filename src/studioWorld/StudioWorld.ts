@@ -243,15 +243,12 @@ export function createStudioWorld(
   function step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean) {
     if (disposed) return;
     setMotionEnabled(!reducedMotion);
-    if (frameIndex === lastSteppedFrame && delta > 0) {
+    if (frameIndex === lastSteppedFrame) {
       return;
     }
-    if (frameIndex !== lastSteppedFrame) {
-      lastSteppedFrame = frameIndex;
-      worldUpdatesThisFrame = 0;
-    }
+    lastSteppedFrame = frameIndex;
+    worldUpdatesThisFrame = 1;
     sharedElapsed = elapsed;
-    worldUpdatesThisFrame += 1;
     worldUpdateCountTotal += 1;
 
     room.update(delta, elapsed);
@@ -262,7 +259,17 @@ export function createStudioWorld(
     workCube.update(delta);
   }
 
-  function prepareRender(mode: StudioWorldRenderMode, roomId: StudioRoomId = 'marketing') {
+  function refreshRenderState(elapsed: number) {
+    if (disposed) return;
+    sharedElapsed = elapsed;
+    room.update(0, elapsed);
+  }
+
+  function prepareRender(
+    mode: StudioWorldRenderMode,
+    roomId: StudioRoomId = 'marketing',
+    reflectionStrength?: number,
+  ) {
     if (disposed) return;
     currentMode = mode;
     currentRoomId = roomId;
@@ -287,7 +294,8 @@ export function createStudioWorld(
     if (weddingsEvents) weddingsEvents.root.visible = true;
     if (brandFilms) brandFilms.root.visible = true;
     if (aboutChair) aboutChair.root.visible = true;
-    room.floorMaterial.uniforms.uReflectionStrength.value = baseFloorReflectionStrength;
+    room.floorMaterial.uniforms.uReflectionStrength.value =
+      reflectionStrength ?? baseFloorReflectionStrength;
   }
 
   function getCleanForegroundRoots(): THREE.Object3D[] {
@@ -371,6 +379,7 @@ export function createStudioWorld(
     setMotionEnabled,
     setPointerTarget: x => room.setPointerTarget(x),
     step,
+    refreshRenderState,
     prepareRender,
     getCleanForegroundRoots,
     onForegroundLoaded,
