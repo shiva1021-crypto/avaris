@@ -39,6 +39,7 @@ const CYCLE_ORDER: readonly PreviewId[] = [
   'shop-brand-films',
   'weddings-events',
   'our-work',
+  'about',
 ];
 
 const cyclePaths: Record<PreviewId, string> = {
@@ -46,6 +47,7 @@ const cyclePaths: Record<PreviewId, string> = {
   'shop-brand-films': '/brand-films/',
   'weddings-events': '/weddings-events/',
   'our-work': '/work/',
+  about: '/about/',
 };
 
 function abortError() {
@@ -322,6 +324,8 @@ export async function mountHomeLensScene(
   let homePreviewPrepared = false;
   let reverseSourceCamera: THREE.PerspectiveCamera | null = null;
   let cancelOptionalWarmup: (() => void) | undefined;
+  let previewWarmupPending = false;
+  let transitionResourcesPrepared = false;
   let latestFrameOut: TransitionFrameOutput | null = null;
 
   // Lazy Full-Frame compositor resources (allocated ONLY if scope === 'full-frame' is enabled).
@@ -472,6 +476,21 @@ export async function mountHomeLensScene(
       transitionController.resize(width, height, pixelRatio);
     }
     return { world: studioWorld, controller: transitionController };
+  }
+
+  function prepareNextPreview() {
+    const world = studioWorld;
+    if (!world || previewWarmupPending || cancelOptionalWarmup || !transitionResourcesPrepared) return;
+    const nextRoom = PREVIEW_TO_ROOM[CYCLE_ORDER[(activeCycleSlot + 1) % CYCLE_ORDER.length]];
+    if (world.hasRoomReady(nextRoom) && world.isTransitionWarmReady(nextRoom)) return;
+    cancelOptionalWarmup = scheduleIdleWork(() => {
+      cancelOptionalWarmup = undefined;
+      if (disposed || transitionController?.isActive()) return;
+      previewWarmupPending = true;
+      void world.preparePreviewRoom(nextRoom, () =>
+        !transitionController?.isActive() && webgl.canvas.dataset.activeScene === 'home',
+      ).finally(() => { previewWarmupPending = false; });
+    }, 320, () => !transitionController?.isActive() && webgl.canvas.dataset.activeScene === 'home', 2, 1500);
   }
 
   function explore(path?: string) {
@@ -665,17 +684,23 @@ export async function mountHomeLensScene(
           }
           irisCyclePhase = Math.max(0, sceneElapsed - cycleStartElapsed);
           const cycleBucket = Math.floor(irisCyclePhase / irisCyclePeriod);
-          const cycleTime = irisCyclePhase % irisCyclePeriod;
+          let cycleTime = irisCyclePhase % irisCyclePeriod;
           if (cycleBucket !== lastCycleBucket) {
-            lastCycleBucket = cycleBucket;
+            lastCycleBucket = 0;
+            cycleStartElapsed = sceneElapsed;
+            cycleTime = 0;
             const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
             const nextPreview = CYCLE_ORDER[nextSlot];
             if (cycleBucket > 0 && livePortal.hasRoomReady(nextPreview) &&
                 studioWorld?.isTransitionWarmReady(PREVIEW_TO_ROOM[nextPreview])) {
               activeCycleSlot = nextSlot;
               currentCyclePage = nextPreview;
+              livePortal.setRoom(nextPreview);
+              livePortal.renderPortal(0, globalElapsed, true);
+              perfMark('mybi:live-preview-' + PREVIEW_TO_ROOM[nextPreview]);
             }
           }
+          prepareNextPreview();
           // The original clips meet at the fully open and fully closed poses.
           const closeStart = irisCyclePeriod - closeDuration / 1.4;
           if (cycleTime >= closeStart) {
@@ -748,6 +773,7 @@ export async function mountHomeLensScene(
     }
 
     if (activePhase === 'PREPARING') {
+      if (lockedPreviewId === currentCyclePage && firstPortalRendered) return;
       // Hold lens & portal steady while shaders, RenderPipeline, and destination assets prepare.
       // Never display any static fallback texture inside the lens.
       if (livePortal?.isReady() && livePortal.hasRoomReady(lockedPreviewId)) {
@@ -784,7 +810,7 @@ export async function mountHomeLensScene(
       transitionStartRotY = Math.sin(sceneElapsed * 0.55) * 0.055 + pointerX * 0.13;
       transitionStartRotZ = pointerX * -0.02;
     }
-    const roughAlign = Math.max(0, Math.min(1, roughU / 0.24));
+    const roughAlign = THREE.MathUtils.clamp(reversing ? roughU / 0.24 : (roughU - 0.05) / 0.42, 0, 1);
     const alignS = roughAlign * roughAlign * (3 - 2 * roughAlign);
     const roughIris = Math.max(0, Math.min(1, roughU / 0.22));
     const irisS = roughIris * roughIris * (3 - 2 * roughIris);
@@ -1120,7 +1146,7 @@ export async function mountHomeLensScene(
     id: 'home',
     hostElement: host,
     canvasClassName: 'home-lens-canvas',
-    dprCap: () => webgl.quality.dprCap,
+    dprCap: narrow => narrow ? Math.min(2, webgl.quality.dprCap + 0.5) : webgl.quality.dprCap,
     resize: resizeScene,
     update: updateScene,
     render: renderScene,
@@ -1195,15 +1221,10 @@ export async function mountHomeLensScene(
         } catch (error) {
           console.warn('Transition preparation did not complete.', error);
         }
-        if (disposed) return;
-        if (webgl.quality.eagerOptionalRooms && !webgl.conserveData) {
-          cancelOptionalWarmup = scheduleIdleWork(
-            () => studioWorld?.scheduleWarmup(),
-            webgl.quality.backgroundWarmDelayMs,
-          );
-        }
       }).finally(() => {
-        if (!disposed) options.onTransitionResourcesReady?.();
+        if (disposed) return;
+        transitionResourcesPrepared = true;
+        options.onTransitionResourcesReady?.();
       });
     }, options.deferReveal ? 700 : 120, () => true, 0);
   }

@@ -17,6 +17,9 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   let disposed = false;
   let contextLost = false;
 
+  const seamMeasure = document.createElement('div');
+  seamMeasure.style.cssText = 'position:absolute;width:0;height:clamp(240px,40vh,380px);visibility:hidden;pointer-events:none';
+  parkElement.appendChild(seamMeasure);
   const canvas = document.createElement('canvas');
   canvas.dataset.engine = 'three.js r182 · MYBI persistent';
   canvas.setAttribute('aria-hidden', 'true');
@@ -34,6 +37,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     });
   } catch (error) {
     canvas.remove();
+    seamMeasure.remove();
     throw error;
   }
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -66,6 +70,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   let frameIndex = 0;
   let cssWidth = 1;
   let cssHeight = 1;
+  let studioOverlay = { height: 1, seam: 240, reducedMotion };
   let lastPixelRatio = 1;
 
   // Optional EXT_disjoint_timer_query_webgl2 passive GPU timing (non-blocking, polls completed queries).
@@ -203,7 +208,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     const height = Math.max(1, Math.round(bounds.height || window.innerHeight));
     const narrow = width < 768 || mobileMedia.matches;
     const pixelRatio = Math.min(
-      window.devicePixelRatio || 1, activeScene.dprCap(narrow), quality.profile.dprCap,
+      window.devicePixelRatio || 1, activeScene.dprCap(narrow),
       Math.sqrt(quality.profile.maxPixels / (width * height)),
     );
     if (transitionActive && (width !== cssWidth || height !== cssHeight || pixelRatio !== lastPixelRatio)) {
@@ -213,6 +218,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     const sizeChanged = width !== cssWidth || height !== cssHeight || pixelRatio !== lastPixelRatio;
     cssWidth = width;
     cssHeight = height;
+    studioOverlay = { height, seam: seamMeasure.getBoundingClientRect().height || 240, reducedMotion };
     lastPixelRatio = pixelRatio;
 
     if (!contextLost && sizeChanged) {
@@ -432,6 +438,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   function onMotionChange() {
     if (disposed) return;
     reducedMotion = motionMedia.matches;
+    studioOverlay.reducedMotion = reducedMotion;
     const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
     activeScene?.onMotionChange?.(reducedMotion);
 
@@ -536,6 +543,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     renderer.dispose();
     renderer.forceContextLoss();
     canvas.remove();
+    seamMeasure.remove();
   }
 
   return {
@@ -564,6 +572,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     getLastFrameIntervalMs: () => lastFrameIntervalMs,
     getLastFrameDurationMs: () => lastFrameDurationMs,
     getLastGpuFrameMs: () => lastGpuFrameMs,
+    getStudioHeroOverlay: () => studioOverlay,
     getCssDimensions: () => ({ width: cssWidth, height: cssHeight, pixelRatio: lastPixelRatio }),
     renderImmediate,
     requestResize,

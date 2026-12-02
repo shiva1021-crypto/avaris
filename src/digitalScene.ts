@@ -286,9 +286,9 @@ export async function mountDigitalScene(
       hostElement: host,
       canvasClassName: 'digital-scene-canvas',
       canAdaptQuality: () => !cameraTween?.isActive(),
-      dprCap: isNarrow => isNarrow
+      dprCap: isNarrow => Math.min(webgl.quality.dprCap, isNarrow
         ? digitalSceneConfig.performance.mobileDpr
-        : digitalSceneConfig.performance.desktopDpr,
+        : digitalSceneConfig.performance.desktopDpr),
       resize: resizeScene,
       update: updateScene,
       render: renderScene,

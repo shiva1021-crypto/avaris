@@ -4,7 +4,8 @@ export type PreviewId =
   | 'business-marketing'
   | 'shop-brand-films'
   | 'weddings-events'
-  | 'our-work';
+  | 'our-work'
+  | 'about';
 
 export type HomeLensLoadStage = 'fetching' | 'parsing' | 'compiling' | 'ready' | 'error';
 

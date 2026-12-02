@@ -13,6 +13,7 @@ export const PREVIEW_TO_ROOM: Record<PreviewId, StudioRoomId> = {
   'shop-brand-films': 'brand-films',
   'weddings-events': 'weddings-events',
   'our-work': 'work',
+  about: 'about',
 };
 
 export interface LiveStudioPortal {
@@ -179,7 +180,9 @@ export async function createLiveStudioPortal(
 
       // Render through the same RenderPipeline used on destination routes so lighting,
       // reflections, bloom, tone curve, and isolated hero models match 1-to-1.
-      const render = () => portalPipeline.render(studioWorld.scene, portalCamera, elapsed, portalTarget, { forceRefresh: roomChanged });
+      const render = () => portalPipeline.render(studioWorld.scene, portalCamera, elapsed, portalTarget, {
+        forceRefresh: roomChanged, heroOverlay: webgl.getStudioHeroOverlay(),
+      });
       if (studioWorld.getDestinationCamera()) studioWorld.withRoomRender('portal', activeRoomId, render);
       else {
         studioWorld.prepareRender('portal', activeRoomId);

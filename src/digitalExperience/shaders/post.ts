@@ -1,3 +1,4 @@
+import { studioHeroOverlayGlsl } from './heroOverlay';
 import {
   opticalDistortionGlsl,
   opticalDistortionUniformDeclarations,
@@ -55,6 +56,7 @@ export const compositeFragmentShader = `
   uniform float uDistortion;
   uniform float uGrain;
   uniform float uOpticalApplyInComposite;
+  ${studioHeroOverlayGlsl}
   ${opticalDistortionUniformDeclarations}
   ${opticalDistortionGlsl}
   varying vec2 vUv;
@@ -95,6 +97,6 @@ export const compositeFragmentShader = `
     color += grain * uGrain;
     color *= edgeMask;
 
-    gl_FragColor = vec4(color, 1.0);
+    gl_FragColor = vec4(applyStudioHeroOverlay(color, vUv), 1.0);
   }
 `;

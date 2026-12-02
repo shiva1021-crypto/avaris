@@ -1,3 +1,4 @@
+import { studioHeroOverlayGlsl } from '../shaders/heroOverlay';
 import * as THREE from 'three';
 import type { DevicePerformanceProfile } from '../../performance/deviceProfile';
 import {
@@ -44,6 +45,7 @@ const foregroundMergeFragmentShader = `
   uniform sampler2D uForeground;
   uniform vec2 uOpticalResolution;
   uniform float uForceSrgbEncode;
+  ${studioHeroOverlayGlsl}
   ${opticalDistortionUniformDeclarations}
   ${opticalDistortionGlsl}
   varying vec2 vUv;
@@ -65,7 +67,7 @@ const foregroundMergeFragmentShader = `
       : texture2D(uBase, sampleUv).rgb;
 
     if (fg.a <= 0.001) {
-      gl_FragColor = vec4(baseEncoded, 1.0);
+      gl_FragColor = vec4(applyStudioHeroOverlay(baseEncoded, vUv), 1.0);
       return;
     }
 
@@ -82,7 +84,7 @@ const foregroundMergeFragmentShader = `
     vec3 fgEncoded = uForceSrgbEncode > 0.5
       ? sRGBTransferOETF(gl_FragColor).rgb
       : gl_FragColor.rgb;
-    gl_FragColor = vec4(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), 1.0);
+    gl_FragColor = vec4(applyStudioHeroOverlay(mix(baseEncoded, fgEncoded, clamp(fg.a, 0.0, 1.0)), vUv), 1.0);
   }
 `;
 
@@ -160,6 +162,7 @@ export class RenderPipeline {
       uDistortion: { value: 0.006 },
       uGrain: { value: 0.006 },
       uOpticalApplyInComposite: { value: 1 },
+      uStudioHeroOverlay: { value: new THREE.Vector4() },
       ...createOpticalUniforms(),
     },
     vertexShader: fullscreenVertexShader,
@@ -173,6 +176,7 @@ export class RenderPipeline {
       uForeground: { value: null },
       uOpticalResolution: { value: new THREE.Vector2(1, 1) },
       uForceSrgbEncode: { value: 0 },
+      uStudioHeroOverlay: { value: new THREE.Vector4() },
       ...createOpticalUniforms(),
     },
     vertexShader: fullscreenVertexShader,
@@ -446,7 +450,7 @@ export class RenderPipeline {
     camera: THREE.PerspectiveCamera,
     elapsed: number,
     outputTarget: THREE.WebGLRenderTarget | null = null,
-    options: { updateReflection?: boolean; forceRefresh?: boolean; moving?: boolean } = {},
+    options: { updateReflection?: boolean; forceRefresh?: boolean; moving?: boolean; heroOverlay?: { height: number; seam: number; reducedMotion: boolean } } = {},
   ) {
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
@@ -551,7 +555,14 @@ export class RenderPipeline {
       this.compositeMaterial.uniforms.uBloom.value = this.bloomBlurB.texture;
       this.compositeMaterial.uniforms.uTime.value = elapsed;
 
-      if (visibleForeground.length > 0 && (outputTarget !== null || this.opticalActive)) {
+      const heroOverlay = options.heroOverlay;
+      const merge = visibleForeground.length > 0 && (outputTarget !== null || this.opticalActive || heroOverlay);
+      const overlay = this.compositeMaterial.uniforms.uStudioHeroOverlay.value as THREE.Vector4;
+      overlay.set(heroOverlay?.seam ?? 0, heroOverlay?.height ?? 0,
+        Math.max(560, heroOverlay?.height ?? 0), Number(heroOverlay?.reducedMotion ?? false));
+      this.foregroundMergeMaterial.uniforms.uStudioHeroOverlay.value.copy(overlay);
+      if (merge) {
+        overlay.x = 0;
         // Off-screen or optical-active pass: composite base to temp, encode clean foreground
         // with identical ACESFilmic + sRGB output, and apply unified optical warp before merge.
         this.compositeMaterial.uniforms.uOpticalApplyInComposite.value = 0;

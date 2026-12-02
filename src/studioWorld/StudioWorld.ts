@@ -90,10 +90,6 @@ export function createStudioWorld(
     warmupPaused = paused;
   }
 
-  function waitForWarmupSlot() {
-    return waitForIdle(signal, () => !warmupPaused);
-  }
-
   function ensureGlobe(): Promise<GlobeHandle | undefined> {
     if (globe) return Promise.resolve(globe);
     if (globeTask) return globeTask;
@@ -274,7 +270,7 @@ export function createStudioWorld(
       cancelCacheTrim = undefined;
       if (disposed || webgl.quality.eagerOptionalRooms) return;
       // Asset audit estimates for material textures with mipmaps and geometry buffers.
-      const budget = webgl.quality.tier === 'lite' ? 72 : 80;
+      const budget = webgl.quality.tier === 'lite' && webgl.canvas.dataset.activeScene !== 'home' ? 72 : 80;
       const cached = [
         { id: 'brand-films', handle: brandFilms, mib: 27, clear: () => { brandFilms = brandFilmsTask = undefined; } },
         { id: 'weddings-events', handle: weddingsEvents, mib: 45, clear: () => { weddingsEvents = weddingsEventsTask = undefined; } },
@@ -306,7 +302,7 @@ export function createStudioWorld(
     return warmReadyRooms.has(roomId);
   }
 
-  async function uploadRoomTextures(root: THREE.Object3D) {
+  async function uploadRoomTextures(root: THREE.Object3D, wait: () => Promise<void>) {
     const textures = new Set<THREE.Texture>();
     root.traverse(obj => {
       if (!(obj instanceof THREE.Mesh)) return;
@@ -318,7 +314,7 @@ export function createStudioWorld(
       }
     });
     for (const texture of textures) {
-      await waitForWarmupSlot();
+      await wait();
       webgl.renderer.initTexture(texture);
     }
   }
@@ -408,7 +404,7 @@ export function createStudioWorld(
         : pipeline.compile(scene, camera, getCleanForegroundRoots().length > 0));
       perfMeasure(mark, mark + '-start');
       if (options?.background && !promotedWarmups.has(targetKey)) {
-        await waitForIdle(signal, () => !warmupPaused || promotedWarmups.has(targetKey));
+        await waitForIdle(signal, () => !warmupPaused || promotedWarmups.has(targetKey), 1500);
       }
       if (disposed) return;
       const current = webgl.getCssDimensions();
@@ -440,37 +436,50 @@ export function createStudioWorld(
 
     void (async () => {
       for (const roomId of ['brand-films', 'weddings-events', 'work', 'about'] as const) {
-        if (isTransitionWarmReady(roomId)) continue;
-        await waitForWarmupSlot();
         if (webgl.conserveData || !webgl.quality.eagerOptionalRooms) break;
-        const mark = 'mybi:background-room-' + roomId;
-        perfMark(mark + '-start');
-        const loadNow = new Promise<void>(resolve => promoteDecode.set(roomId, resolve));
-        try {
-          await loadRoom(roomId, () => Promise.race([waitForWarmupSlot(), loadNow]));
-        } finally {
-          promoteDecode.delete(roomId);
-        }
-        await waitForWarmupSlot();
-        if (!hasRoomReady(roomId)) continue;
-        const root = roomId === 'brand-films' ? brandFilms?.root
-          : roomId === 'weddings-events' ? weddingsEvents?.root
-          : roomId === 'about' ? aboutChair?.root : workCube.root;
-        if (root) await uploadRoomTextures(root);
-        await waitForWarmupSlot();
-        const { width, height } = webgl.getCssDimensions();
-        const cfg = digitalSceneConfig.rooms[roomId];
-        const camera = new THREE.PerspectiveCamera(42, width / Math.max(1, height), 0.05, 70);
-        const [x, , z] = digitalSceneConfig.hub;
-        camera.position.set(x, cfg.cameraY, z);
-        camera.lookAt(x + Math.sin(cfg.yaw) * cfg.distance, cfg.targetY, z - Math.cos(cfg.yaw) * cfg.distance);
-        camera.updateMatrixWorld(true);
-        await warmShadersForCamera(camera, roomId, { background: true });
-        perfMeasure(mark, mark + '-start');
+        await preparePreviewRoom(roomId);
       }
+    })().finally(() => { warmupScheduled = false; });
+  }
+
+  const previewPreparation = new Map<StudioRoomId, Promise<void>>();
+
+  function preparePreviewRoom(roomId: StudioRoomId, canRun = () => true) {
+    if (disposed || (hasRoomReady(roomId) && isTransitionWarmReady(roomId))) return Promise.resolve();
+    const existing = previewPreparation.get(roomId);
+    if (existing) return existing;
+    const wait = () => waitForIdle(signal, () => !warmupPaused && canRun(), 1500);
+    const mark = 'mybi:background-room-' + roomId;
+    const task = (async () => {
+      await wait();
+      perfMark(mark + '-start');
+      const loadNow = new Promise<void>(resolve => promoteDecode.set(roomId, resolve));
+      try {
+        await loadRoom(roomId, () => Promise.race([wait(), loadNow]));
+      } finally {
+        promoteDecode.delete(roomId);
+      }
+      if (!hasRoomReady(roomId)) return;
+      await wait();
+      const root = roomId === 'brand-films' ? brandFilms?.root
+        : roomId === 'weddings-events' ? weddingsEvents?.root
+        : roomId === 'about' ? aboutChair?.root : roomId === 'work' ? workCube.root : globe?.root;
+      if (root) await uploadRoomTextures(root, wait);
+      await wait();
+      const { width, height } = webgl.getCssDimensions();
+      const cfg = digitalSceneConfig.rooms[roomId];
+      const camera = new THREE.PerspectiveCamera(42, width / Math.max(1, height), 0.05, 70);
+      const [x, , z] = digitalSceneConfig.hub;
+      camera.position.set(x, cfg.cameraY, z);
+      camera.lookAt(x + Math.sin(cfg.yaw) * cfg.distance, cfg.targetY, z - Math.cos(cfg.yaw) * cfg.distance);
+      camera.updateMatrixWorld(true);
+      await warmShadersForCamera(camera, roomId, { background: true });
+      perfMeasure(mark, mark + '-start');
     })().catch(error => {
-      if (!signal.aborted) console.warn('Optional studio preparation did not complete.', error);
-    }).finally(() => { warmupScheduled = false; });
+      if (!signal.aborted) console.warn('Studio preview preparation did not complete.', error);
+    }).finally(() => { previewPreparation.delete(roomId); });
+    previewPreparation.set(roomId, task);
+    return task;
   }
 
   function step(frameIndex: number, delta: number, elapsed: number, reducedMotion: boolean, turning = false) {
@@ -629,6 +638,7 @@ export function createStudioWorld(
     getLoadedRooms,
     ensureRoomReady,
     scheduleWarmup,
+    preparePreviewRoom,
     scheduleCacheTrim,
     setWarmupPaused,
     setMotionEnabled,

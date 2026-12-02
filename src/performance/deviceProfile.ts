@@ -93,6 +93,7 @@ export function scheduleIdleWork(
   delayMs: number,
   canRun: () => boolean = () => true,
   minimumBudgetMs = 2,
+  timeoutMs?: number,
 ): () => void {
   let cancelled = false;
   let timer = 0;
@@ -103,14 +104,15 @@ export function scheduleIdleWork(
       const run = (deadline?: IdleDeadline) => {
         if (cancelled) return;
         if (document.hidden || (minimumBudgetMs > 0 && performance.now() - lastInteraction < 450) ||
-            !canRun() || (deadline && deadline.timeRemaining() < minimumBudgetMs)) {
+            !canRun() || (deadline && !deadline.didTimeout && deadline.timeRemaining() < minimumBudgetMs)) {
           schedule(160);
           return;
         }
         callback();
       };
       if (typeof window.requestIdleCallback === 'function') {
-        idleId = window.requestIdleCallback(run, minimumBudgetMs === 0 ? { timeout: 240 } : undefined);
+        const timeout = timeoutMs ?? (minimumBudgetMs === 0 ? 240 : undefined);
+        idleId = window.requestIdleCallback(run, timeout === undefined ? undefined : { timeout });
       }
       else run();
     }, delay);
@@ -123,7 +125,7 @@ export function scheduleIdleWork(
   };
 }
 
-export function waitForIdle(signal: AbortSignal, canRun: () => boolean): Promise<void> {
+export function waitForIdle(signal: AbortSignal, canRun: () => boolean, timeoutMs?: number): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason);
@@ -132,7 +134,7 @@ export function waitForIdle(signal: AbortSignal, canRun: () => boolean): Promise
     const cancel = scheduleIdleWork(() => {
       signal.removeEventListener('abort', onAbort);
       resolve();
-    }, 0, canRun);
+    }, 0, canRun, 2, timeoutMs);
     function onAbort() {
       cancel();
       reject(signal.reason);

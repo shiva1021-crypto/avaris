@@ -45,6 +45,7 @@ export interface StudioWorld {
   getLoadedRooms(): StudioRoomId[];
   ensureRoomReady(roomId: StudioRoomId): Promise<void>;
   scheduleWarmup(): void;
+  preparePreviewRoom(roomId: StudioRoomId, canRun?: () => boolean): Promise<void>;
   scheduleCacheTrim(): void;
   setWarmupPaused(paused: boolean): void;
   setMotionEnabled(enabled: boolean): void;

@@ -47,6 +47,7 @@ export interface StudioWebGLController {
   getLastFrameIntervalMs(): number;
   getLastFrameDurationMs(): number;
   getLastGpuFrameMs(): number | null;
+  getStudioHeroOverlay(): { height: number; seam: number; reducedMotion: boolean };
   getCssDimensions(): { width: number; height: number; pixelRatio: number };
   renderImmediate(id?: StudioWebGLSceneId): void;
   requestResize(id?: StudioWebGLSceneId): void;

@@ -208,9 +208,10 @@ export class TransitionController {
       const aspect = this.cssWidth / Math.max(1, this.cssHeight);
       const narrow = this.cssWidth < 768 || this.mobile;
       const destination = buildDestinationPose(roomId, aspect, narrow);
-      interpolateCameraPose(destination.pose, destination.pose, 1, this.transitionCamera);
+      const warmCamera = this.transitionCamera.clone();
+      interpolateCameraPose(destination.pose, destination.pose, 1, warmCamera);
       await this.studioWorld.ensureRoomReady(roomId);
-      await this.studioWorld.warmShadersForCamera(this.transitionCamera, roomId);
+      await this.studioWorld.warmShadersForCamera(warmCamera, roomId);
       this.prewarmFullFrameIfSelected();
       if (idlePrewarm) {
         perfMark('mybi:transition-idle-prewarm-end');
@@ -494,6 +495,7 @@ export class TransitionController {
 
     this.syncDrawingBufferSize();
     this.homeStartPose = captureCameraPose(request.homeCamera);
+    this.homeRestOrientation.copy(request.homeCamera.quaternion);
     this.homeCameraFov = request.homeCamera.fov;
 
     const aspect = this.cssWidth / Math.max(1, this.cssHeight);
@@ -764,14 +766,14 @@ export class TransitionController {
     const steven = this.opticalRuntime.getConfig().stevenReference;
     const lensAlignAlpha = smoothstep(0, 0.24, u);
     const irisOpenAlpha = smoothstep(0, 0.22, u);
-    const baseCameraPush = smoothstep(0, 0.88, u);
+    const pushProgress = !reversing && steven.enabled
+      ? u + 0.06 * smoothstep(0, 0.10, u) * (1 - smoothstep(0.10, 0.38, u))
+      : u;
+    const baseCameraPush = smoothstep(0, 0.88, pushProgress);
     const acceleratedCameraPush = steven.enabled
       ? Math.pow(baseCameraPush, 1 + steven.cameraAcceleration * 0.4)
       : easeInOutCubic(baseCameraPush);
-    // Keep the approved acceleration curve after the opening beat, but give the
-    // first rendered frames a small, continuous forward toe that reads immediately.
-    const earlyVisibleToe = u * 0.14 * (1 - smoothstep(0.1, 0.32, u));
-    const cameraPushAlpha = reversing ? acceleratedCameraPush : Math.max(acceleratedCameraPush, earlyVisibleToe);
+    const cameraPushAlpha = acceleratedCameraPush;
     const camSyncAlpha = steven.enabled
       ? smoothstep(0, 0.86, u)
       : smoothstep(0.0, 0.72, u);
@@ -816,7 +818,8 @@ export class TransitionController {
       THREE.MathUtils.lerp(startPose.position[2], stopZ, cameraPushAlpha),
     );
     homeCamera.lookAt(aperture.center.x, aperture.center.y, aperture.center.z);
-    if (reversing) homeCamera.quaternion.slerp(this.homeRestOrientation, 1 - lensAlignAlpha);
+    const aimAlpha = reversing ? lensAlignAlpha : smoothstep(0, 0.55, cameraPushAlpha);
+    homeCamera.quaternion.slerp(this.homeRestOrientation, 1 - aimAlpha);
     homeCamera.updateMatrixWorld(true);
     if (!this.paused && this.scrubProgress === null && delta > 0) {
       const homeTravel = Math.abs(homeCamera.position.z - prevZ);
@@ -883,7 +886,7 @@ export class TransitionController {
         this.transitionCamera,
         globalElapsed,
         this.destinationTarget,
-        { updateReflection },
+        { updateReflection, heroOverlay: this.webgl.getStudioHeroOverlay() },
       );
       if (this.direction === 'forward' && this.approachFrameCount === 1) {
         perfMark('mybi:first-dest-render');
@@ -933,7 +936,9 @@ export class TransitionController {
     if (!this.pipeline || !this.lockedRoomId) return;
     this.studioWorld.prepareRender('destination', this.lockedRoomId);
     this.pipeline.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
-    this.pipeline.render(this.studioWorld.scene, this.transitionCamera, globalElapsed, null);
+    this.pipeline.render(this.studioWorld.scene, this.transitionCamera, globalElapsed, null, {
+      heroOverlay: this.webgl.getStudioHeroOverlay(),
+    });
     this.studioWorld.recordDestinationRender();
   }
 
