@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useStudioWebGL } from './webgl/StudioWebGLProvider';
 import './homeLens/home-lens.css';
 import type { StudioRoomId } from './digitalScene/config';
+import { preloadHomeLensAssets } from './homeLens/assets';
 
 interface HomeLensSceneHandle {
   dispose(): void;
   reveal(): void;
   explore(path?: string): void;
   activate(): void;
+  prepareReturn(roomId: StudioRoomId): Promise<void>;
   returnFromStudio(roomId: StudioRoomId): boolean;
 }
 
@@ -21,6 +23,7 @@ export default function HomeLensDial({
   active = true,
   returnFromRoom,
   onReturnComplete,
+  onReturnPrepared,
 }: {
   onReady(): void;
   onError(): void;
@@ -31,45 +34,61 @@ export default function HomeLensDial({
   active?: boolean;
   returnFromRoom?: StudioRoomId | null;
   onReturnComplete?(): void;
+  onReturnPrepared?(): void;
 }) {
   const { ensureHost } = useStudioWebGL();
   const host = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HomeLensSceneHandle | undefined>(undefined);
-  const revealedRef = useRef(revealed);
   const onNavigateRef = useRef(onNavigate);
   const onTransitionStartRef = useRef(onTransitionStart);
   const [transitioning, setTransitioning] = useState(false);
   const [transitionResourcesReady, setTransitionResourcesReady] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const [failed, setFailed] = useState(false);
   const handledReturnRoom = useRef<StudioRoomId | null>(null);
 
-  revealedRef.current = revealed;
   onNavigateRef.current = onNavigate;
   onTransitionStartRef.current = onTransitionStart;
 
   useEffect(() => {
-    if (revealed) {
-      sceneRef.current?.reveal();
+    if (!active && returnFromRoom && onReturnPrepared) {
+      if (failed) {
+        onReturnPrepared();
+        return;
+      }
+      const scene = sceneRef.current;
+      if (!scene) return;
+      let cancelled = false;
+      void scene.prepareReturn(returnFromRoom).catch(() => {}).finally(() => {
+        if (!cancelled) onReturnPrepared();
+      });
+      return () => { cancelled = true; };
     }
-  }, [revealed]);
-
-  useEffect(() => {
-    if (!active) return;
-    sceneRef.current?.activate();
+    if (!active || !mounted) return;
+    const scene = sceneRef.current;
+    if (!scene) return;
     if (returnFromRoom && handledReturnRoom.current !== returnFromRoom) {
       handledReturnRoom.current = returnFromRoom;
       setTransitioning(true);
-      if (!sceneRef.current?.returnFromStudio(returnFromRoom)) {
-        setTransitioning(false);
-        onReturnComplete?.();
-      }
+      if (scene.returnFromStudio(returnFromRoom)) return;
+      setTransitioning(false);
+      onReturnComplete?.();
     }
-  }, [active, onReturnComplete, returnFromRoom]);
+    if (!returnFromRoom) handledReturnRoom.current = null;
+    scene.activate();
+    if (revealed) scene.reveal();
+  }, [active, failed, mounted, onReturnComplete, onReturnPrepared, returnFromRoom, revealed]);
 
   useEffect(() => {
     if (!host.current) return;
     const controller = new AbortController();
     let mountedScene: HomeLensSceneHandle | undefined;
-    Promise.all([ensureHost(), import('./homeLens/scene')])
+    const getRenderer = ensureHost().then(webgl => {
+      void preloadHomeLensAssets().catch(() => {});
+      void webgl.prepareSharedRoomEnvironment();
+      return webgl;
+    });
+    Promise.all([getRenderer, import('./homeLens/scene')])
       .then(([webgl, module]) =>
         module.mountHomeLensScene(host.current!, controller.signal, webgl, {
           deferReveal,
@@ -93,23 +112,13 @@ export default function HomeLensDial({
       .then(handle => {
         mountedScene = handle;
         sceneRef.current = handle;
-        if (revealedRef.current) {
-          handle.reveal();
-        }
-        if (active) handle.activate();
-        if (active && returnFromRoom) {
-          handledReturnRoom.current = returnFromRoom;
-          setTransitioning(true);
-          if (!handle.returnFromStudio(returnFromRoom)) {
-            setTransitioning(false);
-            onReturnComplete?.();
-          }
-        }
+        setMounted(true);
         onReady();
       })
       .catch(error => {
         if (error instanceof DOMException && error.name === 'AbortError') return;
-        console.error('The homepage lens could not load.', error);
+        console.warn('The homepage lens could not load.', error);
+        setFailed(true);
         onError();
       });
     return () => {
@@ -153,8 +162,11 @@ export default function HomeLensDial({
       <button
         type="button"
         className="home-hero-explore"
-        disabled={transitioning || !transitionResourcesReady}
-        onClick={() => sceneRef.current?.explore()}
+        disabled={!failed && (transitioning || !transitionResourcesReady)}
+        onClick={() => {
+          if (failed) onNavigate?.('/services/');
+          else sceneRef.current?.explore();
+        }}
       >
         <span className="home-explore-dot" aria-hidden="true" />
         <span>Explore</span>

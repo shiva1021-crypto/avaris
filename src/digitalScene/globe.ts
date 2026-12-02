@@ -58,6 +58,7 @@ async function loadLandMask(signal: AbortSignal) {
     texture.wrapT = THREE.ClampToEdgeWrapping;
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     texture.magFilter = THREE.LinearFilter;
+    texture.anisotropy = 8;
     texture.generateMipmaps = true;
     texture.needsUpdate = true;
     return { image, texture };

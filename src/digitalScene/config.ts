@@ -121,7 +121,7 @@ export const digitalSceneConfig = {
     // Fifth room in the continuous 360-degree studio (288 degrees right).
     position: [-6.733, 0, 4.892] as const,
     rotationY: Math.PI * 0.4,
-    modelUrl: '/assets/digital-marketing/about/MYBI_Director_Chair.glb',
+    modelUrl: '/assets/digital-marketing/about/MYBI_Director_Chair.meshopt.glb',
     modelHeight: 2.1,
     floatHeight: 1.12,
   },

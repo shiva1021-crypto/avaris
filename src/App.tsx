@@ -4,16 +4,15 @@ import gsap from 'gsap';
 import StudioIntro, { shouldPlayIntro } from './StudioIntro';
 import HomeLensDial from './HomeLensDial';
 import StudioAtmosphere from './StudioAtmosphere';
-import { preloadHomeLensAssets } from './homeLens/assets';
 import { pages } from './pages';
 import type { StudioRoomId } from './digitalScene/config';
 import { StudioWebGLProvider, useStudioWebGL } from './webgl/StudioWebGLProvider';
-import { getDevicePerformanceProfile, scheduleIdleWork } from './performance/deviceProfile';
 
 type DigitalMarketingPageProps = {
   initialRoom?: StudioRoomId;
   navigate: (href: string) => void;
   suppressArrivalVeil?: boolean;
+  onRoomChange?: (room: StudioRoomId) => void;
 };
 
 let CachedDigitalMarketingPage: ComponentType<DigitalMarketingPageProps> | null = null;
@@ -71,6 +70,7 @@ function StudioApp({
   active = true,
   returnFromRoom = null,
   onReturnComplete,
+  onReturnPrepared,
 }: {
   pathname: string;
   navigate: Navigate;
@@ -79,6 +79,7 @@ function StudioApp({
   active?: boolean;
   returnFromRoom?: StudioRoomId | null;
   onReturnComplete?: () => void;
+  onReturnPrepared?: () => void;
 }) {
   const currentPage = pages.find(page => page.path === pathname);
   const isServicesPage = Boolean(currentPage);
@@ -108,21 +109,6 @@ function StudioApp({
     try { sessionStorage.setItem('avaris-lens-transition', '1'); } catch { /* Storage may be unavailable. */ }
     return preloadDestinationStudio();
   }, [onPrepareRouteTransition]);
-
-  useEffect(() => {
-    if (!isServicesPage) {
-      void preloadHomeLensAssets().catch(() => {});
-    }
-  }, [isServicesPage]);
-
-  useEffect(() => {
-    if (isServicesPage || !loaded || playingIntro) return;
-    const profile = getDevicePerformanceProfile();
-    return scheduleIdleWork(
-      () => { void preloadDestinationStudio(); },
-      Math.min(1600, profile.backgroundWarmDelayMs),
-    );
-  }, [isServicesPage, loaded, playingIntro]);
 
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
@@ -182,8 +168,8 @@ function StudioApp({
         active={active}
         returnFromRoom={returnFromRoom}
         onReturnComplete={onReturnComplete}
+        onReturnPrepared={onReturnPrepared}
       />
-      {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
     {arriving && <div ref={arrival} className="lens-blackout lens-arrival" aria-hidden="true" />}
     <dialog ref={menu} className="chapter-dialog site-menu" aria-label="Site menu" onClick={event => { if (event.target === event.currentTarget) menu.current?.close(); }}>
@@ -197,11 +183,35 @@ function StudioApp({
 }
 
 function AppRouter() {
-  const { ensureHost } = useStudioWebGL();
+  const { ensureHost, getHost } = useStudioWebGL();
   const [pathname, setPathname] = useState(() => normalizePath(window.location.pathname));
   const [spaNavigated, setSpaNavigated] = useState(false);
   const [homeMounted, setHomeMounted] = useState(() => !STUDIO_ROUTES[normalizePath(window.location.pathname)]);
   const [returnFromRoom, setReturnFromRoom] = useState<StudioRoomId | null>(null);
+  const pendingReturn = useRef<(() => void) | null>(null);
+  const liveRoom = useRef<StudioRoomId | null>(STUDIO_ROUTES[pathname] ?? null);
+  const routeRef = useRef(pathname);
+  routeRef.current = pathname;
+  const onRoomChange = useCallback((room: StudioRoomId) => { liveRoom.current = room; }, []);
+  const onReturnComplete = useCallback(() => setReturnFromRoom(null), []);
+  const onReturnPrepared = useCallback(() => {
+    const finish = pendingReturn.current;
+    if (!finish) return;
+    pendingReturn.current = null;
+    finish();
+  }, []);
+  const requestReturn = useCallback((room: StudioRoomId, updateHistory?: () => void) => {
+    if (pendingReturn.current) return;
+    pendingReturn.current = () => {
+      getHost()?.beginHandover('home');
+      updateHistory?.();
+      setPathname('/');
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    };
+    setSpaNavigated(true);
+    setHomeMounted(true);
+    setReturnFromRoom(room);
+  }, [getHost]);
   const [transitionLabActive] = useState(() => (
     import.meta.env.DEV &&
     new URLSearchParams(window.location.search).get('transitionLab') === '1'
@@ -233,9 +243,12 @@ function AppRouter() {
     const search = searchQuery ? `?${searchQuery}` : '';
     if (nextPath === normalizePath(window.location.pathname) && search === window.location.search && url.hash === window.location.hash) return;
     const currentRoom = STUDIO_ROUTES[normalizePath(window.location.pathname)];
-    if (nextPath === '/' && currentRoom && homeMounted) {
-      setReturnFromRoom(currentRoom);
+    if (nextPath === '/' && currentRoom) {
+      requestReturn(currentRoom, () => window.history.pushState({}, '', '/' + search + url.hash));
+      return;
     }
+    pendingReturn.current = null;
+    setReturnFromRoom(null);
     if (nextPath === '/') setHomeMounted(true);
     window.history.pushState({}, '', `${url.pathname}${search}${url.hash}`);
     if (STUDIO_ROUTES[nextPath] && CachedDigitalMarketingPage) {
@@ -249,17 +262,24 @@ function AppRouter() {
       setPathname(nextPath);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [homeMounted, transitionLabActive]);
+  }, [requestReturn, transitionLabActive]);
 
   useEffect(() => {
     const onPopState = () => {
       const nextPath = normalizePath(window.location.pathname);
+      if (nextPath === '/' && STUDIO_ROUTES[routeRef.current]) {
+        requestReturn(liveRoom.current ?? STUDIO_ROUTES[routeRef.current]);
+        return;
+      }
+      pendingReturn.current = null;
+      setReturnFromRoom(null);
+      if (nextPath === '/') setHomeMounted(true);
       setSpaNavigated(true);
       setPathname(currentPath => STUDIO_ROUTES[currentPath] && STUDIO_ROUTES[nextPath] ? currentPath : nextPath);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [requestReturn]);
 
   const initialStudioRoom = STUDIO_ROUTES[pathname];
   const labOverlay =
@@ -279,6 +299,7 @@ function AppRouter() {
             initialRoom={initialStudioRoom}
             navigate={navigate}
             suppressArrivalVeil={spaNavigated}
+            onRoomChange={onRoomChange}
           />
       );
     } else {
@@ -289,6 +310,7 @@ function AppRouter() {
             initialRoom={initialStudioRoom}
             navigate={navigate}
             suppressArrivalVeil={spaNavigated}
+            onRoomChange={onRoomChange}
           />
         </Suspense>
       );
@@ -306,7 +328,8 @@ function AppRouter() {
           onPrepareRouteTransition={prepareRouteTransition}
           active={!initialStudioRoom}
           returnFromRoom={returnFromRoom}
-          onReturnComplete={() => setReturnFromRoom(null)}
+          onReturnComplete={onReturnComplete}
+          onReturnPrepared={onReturnPrepared}
         />
       )}
       {!initialStudioRoom && pathname !== '/' && (

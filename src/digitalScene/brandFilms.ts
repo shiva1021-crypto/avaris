@@ -14,7 +14,7 @@ export interface BrandFilmsHandle {
 export async function loadBrandFilmsSet(
   signal: AbortSignal,
   mobile: boolean,
-  _awaitAssets = false,
+  beforeDecode?: () => Promise<void>,
 ): Promise<BrandFilmsHandle> {
   if (signal.aborted) throw new DOMException('Brand films scene load aborted', 'AbortError');
   const config = digitalSceneConfig.brandFilms;
@@ -22,6 +22,7 @@ export async function loadBrandFilmsSet(
   const buffer = await loadCachedBinary(config.headphonesUrl);
   perfMark('mybi:bf-fetch-end');
   perfMeasure('mybi:brand-films-fetch', 'mybi:bf-fetch-start', 'mybi:bf-fetch-end');
+  if (beforeDecode) await beforeDecode();
   if (signal.aborted) throw new DOMException('Brand films scene load aborted', 'AbortError');
 
   perfMark('mybi:bf-parse-start');
@@ -125,7 +126,7 @@ export async function loadBrandFilmsSet(
     root,
     update(delta) {
       if (disposed || !motionEnabled || delta <= 0) return;
-      animationTime += Math.min(delta, 0.05);
+      animationTime += delta;
       floatingGroup.position.y = config.floatHeight + Math.sin(animationTime * 0.72) * 0.085;
       floatingGroup.rotation.y = animationTime * 0.12 + Math.sin(animationTime * 0.31) * 0.08;
       floatingGroup.rotation.x = Math.sin(animationTime * 0.38) * 0.016;

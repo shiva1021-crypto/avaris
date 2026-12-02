@@ -4,8 +4,9 @@ import { digitalSceneConfig, type StudioRoomId } from '../digitalScene/config';
 import { applyPortalPreviewCamera } from '../studioWorld/StudioWorldCamera';
 import type { StudioWorld } from '../studioWorld/types';
 import type { StudioWebGLController } from '../webgl/types';
-import { getDevicePerformanceProfile } from '../performance/deviceProfile';
+import type { DevicePerformanceProfile } from '../performance/deviceProfile';
 import type { PreviewId } from './assets';
+import { perfMark, perfMeasure } from '../transitions/perfMarks';
 
 export const PREVIEW_TO_ROOM: Record<PreviewId, StudioRoomId> = {
   'business-marketing': 'marketing',
@@ -20,7 +21,9 @@ export interface LiveStudioPortal {
   readonly isReady: () => boolean;
   readonly hasRoomReady: (id: PreviewId) => boolean;
   setRoom(id: PreviewId): void;
+  setStudioRoom(roomId: StudioRoomId): void;
   setPointer(nx: number, ny: number): void;
+  setQuality(profile: DevicePerformanceProfile): void;
   renderPortal(
     delta: number,
     elapsed: number,
@@ -35,10 +38,11 @@ export async function createLiveStudioPortal(
   studioWorld: StudioWorld,
   mobile: boolean,
   signal: AbortSignal,
+  initialRoom: StudioRoomId = 'marketing',
 ): Promise<LiveStudioPortal> {
   const renderer = webgl.renderer;
-  const performanceProfile = getDevicePerformanceProfile();
-  const size = Math.min(performanceProfile.portalSize, mobile ? 384 : 512);
+  let profile = webgl.quality;
+  const size = Math.min(profile.portalSize, mobile ? 384 : 512);
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -60,20 +64,21 @@ export async function createLiveStudioPortal(
   studioWorld.getCleanForegroundRoots().forEach(root => portalPipeline.addCleanForeground(root));
   const unsubscribeForeground = studioWorld.onForegroundLoaded(root => {
     portalPipeline.addCleanForeground(root);
-  });
+  }, root => portalPipeline.removeCleanForeground(root));
+  portalPipeline.setQuality(profile);
   portalPipeline.resize(size, size, 1);
 
   const portalCamera = new THREE.PerspectiveCamera(mobile ? 50 : 44, 1, 0.05, 70);
   const lookAtTarget = new THREE.Vector3();
 
   let disposed = false;
-  let activeRoomId: StudioRoomId = 'marketing';
+  let activeRoomId = initialRoom;
   let lastRenderedRoomId: StudioRoomId | null = null;
   let timeSinceRender = 1;
   let pointerX = 0;
   let pointerY = 0;
 
-  await studioWorld.ensureRoomReady('marketing');
+  await studioWorld.ensureRoomReady(initialRoom);
 
   if (disposed || signal.aborted) {
     unsubscribeForeground();
@@ -86,37 +91,50 @@ export async function createLiveStudioPortal(
       isReady: () => false,
       hasRoomReady: () => false,
       setRoom() {},
+      setStudioRoom() {},
       setPointer() {},
+      setQuality() {},
       renderPortal() {},
       dispose() {},
     };
   }
 
-  studioWorld.prepareRender('portal', activeRoomId);
   applyPortalPreviewCamera(portalCamera, activeRoomId, webgl.elapsed, pointerX, pointerY, mobile, lookAtTarget);
-  // Pre-warm portal shader variants once at startup; destination shaders warm asynchronously with StudioWorld.
-  await renderer.compileAsync(studioWorld.scene, portalCamera);
+  if (initialRoom === 'marketing') {
+    perfMark('mybi:portal-compile-start');
+    await studioWorld.withRoomRender('portal', activeRoomId, () => portalPipeline.compile(studioWorld.scene, portalCamera));
+    perfMeasure('mybi:portal-compile', 'mybi:portal-compile-start');
+  }
+
+  function setStudioRoom(roomId: StudioRoomId) {
+    if (roomId === activeRoomId) return;
+    activeRoomId = roomId;
+    timeSinceRender = 1;
+  }
 
   return {
     texture: portalTarget.texture,
     camera: portalCamera,
-    isReady: () => studioWorld.hasRoomReady('marketing'),
+    isReady: () => !disposed,
     hasRoomReady(id: PreviewId) {
       return studioWorld.hasRoomReady(PREVIEW_TO_ROOM[id]);
     },
     setRoom(id: PreviewId) {
-      const nextRoom = PREVIEW_TO_ROOM[id];
-      if (nextRoom !== activeRoomId) {
-        activeRoomId = nextRoom;
-        timeSinceRender = 1;
-        if (nextRoom === 'weddings-events' || nextRoom === 'brand-films') {
-          void studioWorld.ensureRoomReady(nextRoom);
-        }
-      }
+      setStudioRoom(PREVIEW_TO_ROOM[id]);
     },
+    setStudioRoom,
     setPointer(nx: number, ny: number) {
       pointerX = nx;
       pointerY = ny;
+    },
+    setQuality(nextProfile) {
+      if (profile === nextProfile) return;
+      profile = nextProfile;
+      const size = Math.min(profile.portalSize, mobile ? 384 : 512);
+      portalTarget.setSize(size, size);
+      portalPipeline.setQuality(profile);
+      portalPipeline.resize(size, size, 1);
+      lastRenderedRoomId = null;
     },
     renderPortal(
       delta: number,
@@ -128,13 +146,12 @@ export async function createLiveStudioPortal(
 
       timeSinceRender += delta;
       const roomChanged = lastRenderedRoomId !== activeRoomId;
-      const minInterval = forceHighRate ? 0 : 1 / 30;
+      const minInterval = forceHighRate ? 0 : 1 / profile.portalHz;
       if (!roomChanged && timeSinceRender < minInterval) return;
 
       timeSinceRender = 0;
       lastRenderedRoomId = activeRoomId;
 
-      studioWorld.prepareRender('portal', activeRoomId);
       if (overrideCamera) {
         portalCamera.position.copy(overrideCamera.position);
         portalCamera.quaternion.copy(overrideCamera.quaternion);
@@ -162,7 +179,12 @@ export async function createLiveStudioPortal(
 
       // Render through the same RenderPipeline used on destination routes so lighting,
       // reflections, bloom, tone curve, and isolated hero models match 1-to-1.
-      portalPipeline.render(studioWorld.scene, portalCamera, elapsed, portalTarget);
+      const render = () => portalPipeline.render(studioWorld.scene, portalCamera, elapsed, portalTarget, { forceRefresh: roomChanged });
+      if (studioWorld.getDestinationCamera()) studioWorld.withRoomRender('portal', activeRoomId, render);
+      else {
+        studioWorld.prepareRender('portal', activeRoomId);
+        render();
+      }
       studioWorld.recordPortalRender();
     },
     dispose() {

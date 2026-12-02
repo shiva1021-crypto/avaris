@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { perfMark, perfMeasure } from '../transitions/perfMarks';
 import { loadCachedBinary } from './assetCache';
 import { digitalSceneConfig } from './config';
 
@@ -13,14 +15,20 @@ export interface AboutChairHandle {
 export async function loadAboutChair(
   signal: AbortSignal,
   mobile: boolean,
+  beforeDecode?: () => Promise<void>,
 ): Promise<AboutChairHandle> {
   if (signal.aborted) throw new DOMException('About chair load aborted', 'AbortError');
   const config = digitalSceneConfig.aboutChair;
+  perfMark('mybi:about-fetch-start');
   const buffer = await loadCachedBinary(config.modelUrl);
+  perfMeasure('mybi:about-fetch', 'mybi:about-fetch-start');
+  if (beforeDecode) await beforeDecode();
   if (signal.aborted) throw new DOMException('About chair load aborted', 'AbortError');
 
-  const loader = new GLTFLoader();
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+  perfMark('mybi:about-parse-start');
   const gltf = await loader.parseAsync(buffer, '');
+  perfMeasure('mybi:about-parse', 'mybi:about-parse-start');
   if (signal.aborted) throw new DOMException('About chair load aborted', 'AbortError');
 
   const root = new THREE.Group();
@@ -103,7 +111,7 @@ export async function loadAboutChair(
     root,
     update(delta) {
       if (disposed || !motionEnabled || delta <= 0) return;
-      animationTime += Math.min(delta, 0.05);
+      animationTime += delta;
       floatingGroup.position.y = config.floatHeight + Math.sin(animationTime * 0.64) * 0.055;
       floatingGroup.rotation.y = animationTime * 0.12 + Math.sin(animationTime * 0.27) * 0.045;
       floatingGroup.rotation.x = Math.sin(animationTime * 0.31) * 0.008;

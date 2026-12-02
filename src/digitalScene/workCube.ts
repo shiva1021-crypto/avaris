@@ -4,6 +4,7 @@ import { digitalSceneConfig } from './config';
 
 export interface WorkCubeHandle {
   root: THREE.Group;
+  loadTextures(): Promise<void>;
   update(delta: number): void;
   setMotionEnabled(enabled: boolean): void;
   dispose(): void;
@@ -25,6 +26,7 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
+  const edgeMeshes: THREE.InstancedMesh[] = [];
   let disposed = false;
   let motionEnabled = true;
 
@@ -56,38 +58,29 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
   core.receiveShadow = true;
   presentation.add(core);
 
-  const makeEdge = (
-    name: string,
-    width: number,
-    height: number,
-    depth: number,
-    x: number,
-    y: number,
-    z: number,
-  ) => {
+  function addEdgeInstances(axis: 'X' | 'Y' | 'Z', width: number, height: number, depth: number) {
     const geometry = new RoundedBoxGeometry(width, height, depth, 4, edgeThickness * 0.42);
     geometries.add(geometry);
-    const edge = new THREE.Mesh(geometry, edgeMaterial);
-    edge.name = name;
-    edge.position.set(x, y, z);
-    edge.castShadow = true;
-    edge.receiveShadow = true;
-    presentation.add(edge);
-  };
-
-  // Four horizontal edges on the X axis.
-  for (const y of [-edgeOffset, edgeOffset]) {
-    for (const z of [-edgeOffset, edgeOffset]) {
-      makeEdge('MetalFrameEdgeX', size + edgeThickness, edgeThickness, edgeThickness, 0, y, z);
+    const edges = new THREE.InstancedMesh(geometry, edgeMaterial, 4);
+    edges.name = 'MetalFrameEdge' + axis;
+    edges.castShadow = true;
+    edges.receiveShadow = true;
+    const transform = new THREE.Matrix4();
+    let index = 0;
+    for (const a of [-edgeOffset, edgeOffset]) {
+      for (const b of [-edgeOffset, edgeOffset]) {
+        transform.makeTranslation(axis === 'X' ? 0 : a, axis === 'Y' ? 0 : axis === 'X' ? a : b, axis === 'Z' ? 0 : b);
+        edges.setMatrixAt(index++, transform);
+      }
     }
+    edges.instanceMatrix.needsUpdate = true;
+    edgeMeshes.push(edges);
+    presentation.add(edges);
   }
 
-  // Four vertical edges on the Y axis.
-  for (const x of [-edgeOffset, edgeOffset]) {
-    for (const z of [-edgeOffset, edgeOffset]) {
-      makeEdge('MetalFrameEdgeY', edgeThickness, size + edgeThickness, edgeThickness, x, 0, z);
-    }
-  }
+  addEdgeInstances('X', size + edgeThickness, edgeThickness, edgeThickness);
+  addEdgeInstances('Y', edgeThickness, size + edgeThickness, edgeThickness);
+  addEdgeInstances('Z', edgeThickness, edgeThickness, size + edgeThickness);
 
   // Phase B: six independent photographic panels sit above the graphite core.
   // They are deliberately separate meshes so later phases can focus, animate,
@@ -139,7 +132,8 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
   ];
 
   const textureLoader = new THREE.TextureLoader();
-  panelFaces.forEach(face => {
+  let textureTask: Promise<void> | undefined;
+  const panelMaterials = panelFaces.map(face => {
     const material = new THREE.MeshBasicMaterial({
       color: 0x17191c,
       toneMapped: false,
@@ -153,37 +147,26 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
     panel.renderOrder = 1;
     presentation.add(panel);
 
-    textureLoader.load(
-      face.url,
-      texture => {
-        if (disposed) {
-          texture.dispose();
-          return;
-        }
-
-        texture.colorSpace = THREE.SRGBColorSpace;
-        texture.wrapS = THREE.ClampToEdgeWrapping;
-        texture.wrapT = THREE.ClampToEdgeWrapping;
-        texture.minFilter = THREE.LinearMipmapLinearFilter;
-        texture.magFilter = THREE.LinearFilter;
-        texture.anisotropy = 8;
-        textures.add(texture);
-        material.map = texture;
-        material.color.setHex(0xffffff);
-        material.needsUpdate = true;
-      },
-      undefined,
-      () => {
-        // The graphite placeholder remains visible if an individual image fails.
-      },
-    );
+    return material;
   });
 
-  // Four depth edges on the Z axis.
-  for (const x of [-edgeOffset, edgeOffset]) {
-    for (const y of [-edgeOffset, edgeOffset]) {
-      makeEdge('MetalFrameEdgeZ', edgeThickness, edgeThickness, size + edgeThickness, x, y, 0);
-    }
+  function loadTextures() {
+    textureTask ??= Promise.all(panelFaces.map(async ({ url }, index) => {
+      const texture = await textureLoader.loadAsync(url).catch(() => null);
+      if (!texture) return;
+      if (disposed) {
+        texture.dispose();
+        return;
+      }
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.anisotropy = 8;
+      textures.add(texture);
+      const material = panelMaterials[index];
+      material.map = texture;
+      material.color.setHex(0xffffff);
+      material.needsUpdate = true;
+    })).then(() => {});
+    return textureTask;
   }
 
   const keyLight = new THREE.PointLight(0xffffff, mobile ? 7 : 10, 8, 1.8);
@@ -195,9 +178,10 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
 
   return {
     root,
+    loadTextures,
     update(delta) {
       if (motionEnabled && delta > 0) {
-        presentation.rotation.y += Math.min(delta, 0.05) * 0.12;
+        presentation.rotation.y += delta * 0.12;
       }
     },
     setMotionEnabled(enabled) {
@@ -206,6 +190,7 @@ export function createWorkCube(mobile: boolean): WorkCubeHandle {
     dispose() {
       if (disposed) return;
       disposed = true;
+      edgeMeshes.forEach(mesh => mesh.dispose());
       textures.forEach(texture => texture.dispose());
       geometries.forEach(geometry => geometry.dispose());
       materials.forEach(material => material.dispose());

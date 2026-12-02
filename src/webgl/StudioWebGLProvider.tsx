@@ -17,6 +17,7 @@ interface StudioWebGLContextValue {
 const StudioWebGLContext = createContext<StudioWebGLContextValue | null>(null);
 
 let singletonHost: StudioWebGLController | null = null;
+let hostCreationError: unknown;
 let singletonPromise: Promise<StudioWebGLController> | null = null;
 let parkElement: HTMLDivElement | null = null;
 let pendingDisposeTimer: number | undefined;
@@ -62,6 +63,7 @@ export function StudioWebGLProvider({ children }: { children: ReactNode }) {
           pendingDisposeTimer = undefined;
           if (providerMountCount > 0) return;
           singletonPromise = null;
+          hostCreationError = undefined;
           if (singletonHost) {
             singletonHost.dispose();
             singletonHost = null;
@@ -76,6 +78,7 @@ export function StudioWebGLProvider({ children }: { children: ReactNode }) {
   const ensureHost = useCallback((): Promise<StudioWebGLController> => {
     cancelScheduledDispose();
     if (singletonHost) return Promise.resolve(singletonHost);
+    if (hostCreationError) return Promise.reject(hostCreationError);
     if (singletonPromise) return singletonPromise;
 
     const park = getOrCreateParkElement();
@@ -86,7 +89,12 @@ export function StudioWebGLProvider({ children }: { children: ReactNode }) {
     singletonPromise = import('./StudioWebGLHost')
       .then(({ createStudioWebGLHost }) => {
         if (!singletonHost) {
-          singletonHost = createStudioWebGLHost(park);
+          try {
+            singletonHost = createStudioWebGLHost(park);
+          } catch (error) {
+            hostCreationError = error;
+            throw error;
+          }
         }
         return singletonHost;
       })

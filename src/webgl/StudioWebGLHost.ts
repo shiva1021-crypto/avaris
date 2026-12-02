@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { getDevicePerformanceProfile } from '../performance/deviceProfile';
+import { createGraphicsQuality } from '../performance/deviceProfile';
 import { perfMark, perfMeasure } from '../transitions/perfMarks';
 import type {
   StudioWebGLContextStats,
@@ -10,7 +10,7 @@ import type {
 } from './types';
 
 export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLController {
-  const performanceProfile = getDevicePerformanceProfile();
+  const quality = createGraphicsQuality();
   const mobileMedia = matchMedia('(max-width: 767px), (pointer: coarse)');
   const motionMedia = matchMedia('(prefers-reduced-motion: reduce)');
   let reducedMotion = motionMedia.matches;
@@ -23,13 +23,19 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   parkElement.dataset.parked = 'true';
   parkElement.appendChild(canvas);
 
-  const renderer = new THREE.WebGLRenderer({
-    canvas,
-    alpha: false,
-    antialias: performanceProfile.tier !== 'low',
-    powerPreference: 'high-performance',
-    preserveDrawingBuffer: false,
-  });
+  let renderer: THREE.WebGLRenderer;
+  try {
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      alpha: false,
+      antialias: quality.profile.tier !== 'low',
+      powerPreference: 'default',
+      preserveDrawingBuffer: false,
+    });
+  } catch (error) {
+    canvas.remove();
+    throw error;
+  }
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.autoClear = true;
@@ -40,11 +46,18 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   let contextRestores = 0;
 
   let sharedRoomEnv: THREE.WebGLRenderTarget | null = null;
+  let bakedRoomEnv: THREE.DataTexture | null = null;
+  let roomEnvironmentLoad: Promise<void> | null = null;
+  let roomEnvironmentPrepared = false;
+  const environmentAbort = new AbortController();
   const trackedRenderTargets = new Set<THREE.WebGLRenderTarget>();
   const cleanupCallbacks = new Set<() => void>();
   const contextRestoreListeners = new Set<(renderer: THREE.WebGLRenderer) => void>();
   const scenes = new Map<StudioWebGLSceneId, StudioWebGLSceneRegistration>();
   let activeSceneId: StudioWebGLSceneId | null = null;
+  let offscreen = false;
+  let transitionActive = false;
+  let resizePending = false;
   let handoverTargetId: StudioWebGLSceneId | null = null;
 
   let animationFrame = 0;
@@ -87,6 +100,13 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     }
   }
 
+  const intersectionObserver = new IntersectionObserver(entries => {
+    const activeHost = activeSceneId ? scenes.get(activeSceneId)?.hostElement : undefined;
+    const entry = entries.find(candidate => candidate.target === activeHost);
+    if (!entry) return;
+    offscreen = !entry.isIntersecting;
+    updateLoopVisibility();
+  });
   const resizeObserver = new ResizeObserver(() => {
     resizeActiveScene();
   });
@@ -96,6 +116,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     canvas.dataset.rendererCreations = String(rendererCreations);
     canvas.dataset.rendererDisposals = String(rendererDisposals);
     canvas.dataset.activeScene = activeSceneId ?? 'parked';
+    canvas.dataset.quality = quality.profile.tier;
   }
   updateCanvasTelemetry();
 
@@ -106,14 +127,14 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   }
 
   function scheduleNextFrame() {
-    if (disposed || contextLost || reducedMotion || document.hidden || animationFrame || !activeSceneId) {
+    if (disposed || contextLost || reducedMotion || document.hidden || offscreen || animationFrame || !activeSceneId) {
       return;
     }
     animationFrame = requestAnimationFrame(tick);
   }
 
   function startLoop() {
-    if (disposed || contextLost || reducedMotion || document.hidden || animationFrame || !activeSceneId) {
+    if (disposed || contextLost || reducedMotion || document.hidden || offscreen || animationFrame || !activeSceneId) {
       return;
     }
     lastFrameTime = performance.now();
@@ -130,7 +151,35 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
   }
 
-  function getSharedRoomEnvironment(): THREE.WebGLRenderTarget {
+  function prepareSharedRoomEnvironment(): Promise<void> | undefined {
+    if (roomEnvironmentPrepared) return;
+    if (!roomEnvironmentLoad) {
+      roomEnvironmentLoad = (async () => {
+        if (typeof DecompressionStream === 'undefined') return;
+        perfMark('mybi:pmrem-load-start');
+        const response = await fetch('/assets/studio-room-environment.pmrem', { signal: environmentAbort.signal });
+        if (!response.ok || !response.body) return;
+        const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+        const buffer = await new Response(stream).arrayBuffer();
+        const width = 768;
+        const height = 1024;
+        if (disposed || buffer.byteLength !== width * height * 8) return;
+        bakedRoomEnv = new THREE.DataTexture(new Uint16Array(buffer), width, height, THREE.RGBAFormat, THREE.HalfFloatType);
+        bakedRoomEnv.mapping = THREE.CubeUVReflectionMapping;
+        bakedRoomEnv.colorSpace = THREE.LinearSRGBColorSpace;
+        bakedRoomEnv.minFilter = THREE.LinearFilter;
+        bakedRoomEnv.magFilter = THREE.LinearFilter;
+        bakedRoomEnv.needsUpdate = true;
+        perfMeasure('mybi:pmrem-load', 'mybi:pmrem-load-start');
+      })().catch(() => {
+        // Older browsers and failed requests use the same environment generated locally.
+      }).finally(() => { roomEnvironmentPrepared = true; });
+    }
+    return roomEnvironmentLoad;
+  }
+
+  function getSharedRoomEnvironment(): THREE.Texture {
+    if (bakedRoomEnv) return bakedRoomEnv;
     if (!sharedRoomEnv) {
       perfMark('mybi:pmrem-start');
       const roomEnv = new RoomEnvironment();
@@ -141,10 +190,10 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       perfMark('mybi:pmrem-end');
       perfMeasure('mybi:pmrem', 'mybi:pmrem-start', 'mybi:pmrem-end');
     }
-    return sharedRoomEnv;
+    return sharedRoomEnv.texture;
   }
 
-  function resizeActiveScene() {
+  function resizeActiveScene(renderWhenStopped = true) {
     if (disposed || !activeSceneId) return;
     const activeScene = scenes.get(activeSceneId);
     if (!activeScene) return;
@@ -153,37 +202,39 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     const width = Math.max(1, Math.round(bounds.width || window.innerWidth));
     const height = Math.max(1, Math.round(bounds.height || window.innerHeight));
     const narrow = width < 768 || mobileMedia.matches;
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, activeScene.dprCap(narrow));
-
+    const pixelRatio = Math.min(
+      window.devicePixelRatio || 1, activeScene.dprCap(narrow), quality.profile.dprCap,
+      Math.sqrt(quality.profile.maxPixels / (width * height)),
+    );
+    if (transitionActive && (width !== cssWidth || height !== cssHeight || pixelRatio !== lastPixelRatio)) {
+      resizePending = true;
+      return;
+    }
+    const sizeChanged = width !== cssWidth || height !== cssHeight || pixelRatio !== lastPixelRatio;
     cssWidth = width;
     cssHeight = height;
     lastPixelRatio = pixelRatio;
 
-    if (!contextLost) {
+    if (!contextLost && sizeChanged) {
       resetRendererState();
-      renderer.setPixelRatio(pixelRatio);
-      renderer.setSize(width, height, false);
+      renderer.setDrawingBufferSize(width, height, pixelRatio);
     }
 
     activeScene.resize(width, height, pixelRatio);
 
-    if (!contextLost && !document.hidden && (reducedMotion || !animationFrame)) {
+    if (renderWhenStopped && !contextLost && !document.hidden && !offscreen && (reducedMotion || !animationFrame)) {
       renderFrame(0, false);
     }
   }
 
   function renderFrame(delta: number, advanceUpdate: boolean) {
-    if (disposed || contextLost || !activeSceneId) return;
+    if (disposed || contextLost || document.hidden || offscreen || !activeSceneId) return;
     const frameStart = performance.now();
     const activeScene = scenes.get(activeSceneId);
     if (!activeScene) return;
 
-    if (advanceUpdate) {
-      activeScene.update(delta, elapsed, reducedMotion);
-    }
-
-    pollCompletedGpuQueries();
-    if (timerExt && !activeGpuQuery && pendingGpuQueries.length < 4) {
+    if (advanceUpdate && frameIndex % 8 === 0) pollCompletedGpuQueries();
+    if (timerExt && advanceUpdate && frameIndex % 8 === 0 && pendingGpuQueries.length < 4) {
       const q = glContext.createQuery();
       if (q) {
         glContext.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
@@ -191,20 +242,24 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       }
     }
 
-    resetRendererState();
-    activeScene.render(renderer, elapsed);
-
-    if (timerExt && activeGpuQuery) {
-      glContext.endQuery(timerExt.TIME_ELAPSED_EXT);
-      pendingGpuQueries.push(activeGpuQuery);
-      activeGpuQuery = null;
+    try {
+      if (advanceUpdate) activeScene.update(delta, elapsed, reducedMotion);
+      if (activeSceneId !== activeScene.id) return;
+      resetRendererState();
+      activeScene.render(renderer, elapsed);
+    } finally {
+      if (timerExt && activeGpuQuery) {
+        glContext.endQuery(timerExt.TIME_ELAPSED_EXT);
+        pendingGpuQueries.push(activeGpuQuery);
+        activeGpuQuery = null;
+      }
     }
     lastFrameDurationMs = performance.now() - frameStart;
   }
 
   function tick(now: number) {
     animationFrame = 0;
-    if (disposed || contextLost || reducedMotion || document.hidden || !activeSceneId) return;
+    if (disposed || contextLost || reducedMotion || document.hidden || offscreen || !activeSceneId) return;
 
     lastFrameIntervalMs = Math.max(0, now - lastFrameTime);
     const delta = Math.min(lastFrameIntervalMs / 1000, 0.05);
@@ -213,6 +268,16 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     frameIndex += 1;
 
     renderFrame(delta, true);
+    const canAdapt = !transitionActive && scenes.get(activeSceneId ?? 'home')?.canAdaptQuality?.() !== false;
+    if (!canAdapt) quality.reset();
+    if (canAdapt && quality.sample(lastFrameIntervalMs, lastFrameDurationMs, lastGpuFrameMs, now)) {
+      updateCanvasTelemetry();
+      lastGpuFrameMs = null;
+      resizeActiveScene(false);
+    } else if (!transitionActive && resizePending) {
+      resizePending = false;
+      resizeActiveScene(false);
+    }
     scheduleNextFrame();
   }
 
@@ -243,7 +308,11 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     } else if (id === null) {
       handoverTargetId = null;
     }
+    if (activeSceneId === id) return;
     activeSceneId = id;
+    intersectionObserver.disconnect();
+    offscreen = false;
+    quality.reset();
     updateCanvasTelemetry();
 
     if (!activeSceneId) {
@@ -254,14 +323,10 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
 
     const activeScene = scenes.get(activeSceneId)!;
     mountCanvasToScene(activeScene);
-    resizeActiveScene();
-    if (!reducedMotion && !document.hidden) {
-      renderFrame(0, false);
-      startLoop();
-    } else {
-      stopLoop();
-      renderFrame(0, false);
-    }
+    intersectionObserver.observe(activeScene.hostElement);
+    resizeActiveScene(false);
+    renderFrame(0, false);
+    startLoop();
   }
 
   function beginHandover(targetId: StudioWebGLSceneId) {
@@ -302,6 +367,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       scenes.delete(scene.id);
       if (activeSceneId === scene.id) {
         activeSceneId = null;
+        intersectionObserver.disconnect();
         updateCanvasTelemetry();
         stopLoop();
         // Keep the rendered destination frame visible on-screen during route handover
@@ -348,18 +414,19 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     };
   }
 
+  function updateLoopVisibility() {
+    if (document.hidden || offscreen) stopLoop();
+    else if (reducedMotion) renderFrame(0, false);
+    else startLoop();
+  }
+
   function onVisibilityChange() {
     if (disposed) return;
     const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
     activeScene?.onVisibilityChange?.(document.hidden);
 
-    if (document.hidden) {
-      stopLoop();
-    } else if (reducedMotion) {
-      renderFrame(0, false);
-    } else {
-      startLoop();
-    }
+    quality.reset();
+    updateLoopVisibility();
   }
 
   function onMotionChange() {
@@ -391,6 +458,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     if (disposed) return;
     contextLost = false;
     contextRestores += 1;
+    if (bakedRoomEnv) bakedRoomEnv.needsUpdate = true;
     resetRendererState();
     contextRestoreListeners.forEach(listener => listener(renderer));
     const activeScene = activeSceneId ? scenes.get(activeSceneId) : undefined;
@@ -413,15 +481,26 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
       activeSceneId,
       registeredScenes: Array.from(scenes.keys()),
       trackedRenderTargets: trackedRenderTargets.size,
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+      estimatedRenderTargetBytes: Array.from(trackedRenderTargets).reduce((sum, target) => {
+        const colorBytes = target.texture.type === THREE.HalfFloatType ? 8 : 4;
+        return sum + target.width * target.height * (colorBytes + (target.depthBuffer ? 4 : 0));
+      }, 0),
     };
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
+    environmentAbort.abort();
+    bakedRoomEnv?.dispose();
+    bakedRoomEnv = null;
     activeSceneId = null;
     stopLoop();
     resizeObserver.disconnect();
+    intersectionObserver.disconnect();
+    for (const query of pendingGpuQueries) glContext.deleteQuery(query);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     motionMedia.removeEventListener('change', onMotionChange);
     canvas.removeEventListener('webglcontextlost', onContextLost);
@@ -471,6 +550,13 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     get frameIndex() {
       return frameIndex;
     },
+    get quality() { return quality.profile; },
+    get conserveData() { return quality.conserveData; },
+    setTransitionActive(active) {
+      if (transitionActive === active) return;
+      transitionActive = active;
+      quality.reset();
+    },
     registerScene,
     activateScene,
     beginHandover,
@@ -481,6 +567,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     getCssDimensions: () => ({ width: cssWidth, height: cssHeight, pixelRatio: lastPixelRatio }),
     renderImmediate,
     requestResize,
+    prepareSharedRoomEnvironment,
     getSharedRoomEnvironment,
     trackRenderTarget,
     registerCleanup,

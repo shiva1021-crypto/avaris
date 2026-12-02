@@ -6,9 +6,10 @@ import { applyDestinationStudioCamera } from './studioWorld/StudioWorldCamera';
 import { acquireStudioWorld } from './studioWorld/StudioWorldManager';
 import { getExistingTransitionController } from './transitions/TransitionController';
 import type { StudioWebGLController } from './webgl/types';
-import { getDevicePerformanceProfile, scheduleIdleWork } from './performance/deviceProfile';
+import { scheduleIdleWork } from './performance/deviceProfile';
 
 export interface DigitalSceneController {
+  prepareRoom(room: StudioRoomId): Promise<boolean>;
   setRoom(room: StudioRoomId, immediate?: boolean): void;
 }
 
@@ -25,15 +26,18 @@ export async function mountDigitalScene(
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(pointer: coarse), (max-width: 767px)').matches;
-  const performanceProfile = getDevicePerformanceProfile();
   const finePointer = matchMedia('(pointer: fine)').matches;
   let reducedMotion = webgl.reducedMotion;
 
+  const environmentReady = webgl.prepareSharedRoomEnvironment();
+  if (environmentReady) await environmentReady;
+  if (signal.aborted) throw abortError();
   const studioWorld = acquireStudioWorld(webgl, mobile);
   const transitionController = getExistingTransitionController(webgl);
   const handoff = transitionController?.claimHandoff(initialRoom) ?? null;
   if (!handoff && !studioWorld.hasRoomReady(initialRoom)) {
     await studioWorld.ensureRoomReady(initialRoom);
+    if (!studioWorld.hasRoomReady(initialRoom)) throw new Error('Studio room assets unavailable.');
   }
   if (signal.aborted) {
     throw abortError();
@@ -50,6 +54,7 @@ export async function mountDigitalScene(
   let disposed = false;
   let cancelOptionalWarmup: (() => void) | undefined;
   let narrow = mobile;
+  let refreshReflection = true;
 
   const initialCamera = digitalSceneConfig.rooms[initialRoom];
   const cameraState = {
@@ -92,7 +97,7 @@ export async function mountDigitalScene(
       applyCamera();
     }
     // Advance the shared destination world exactly once per frame.
-    studioWorld.step(webgl.frameIndex, delta, globalElapsed, reducedMotion);
+    studioWorld.step(webgl.frameIndex, delta, globalElapsed, reducedMotion, cameraTween?.isActive());
   }
 
   function renderScene(activeRenderer: THREE.WebGLRenderer, globalElapsed: number) {
@@ -103,9 +108,10 @@ export async function mountDigitalScene(
     activeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
     activeRenderer.toneMappingExposure = 1.9;
     activeRenderer.autoClear = true;
-    activeRenderer.shadowMap.enabled = performanceProfile.shadows;
-    activeRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    pipeline.render(studioWorld.scene, camera, globalElapsed);
+    pipeline.render(studioWorld.scene, camera, globalElapsed, null, {
+      moving: cameraTween?.isActive(), forceRefresh: refreshReflection,
+    });
+    refreshReflection = false;
     studioWorld.recordDestinationRender();
   }
 
@@ -115,6 +121,8 @@ export async function mountDigitalScene(
     camera.aspect = width / height;
     applyCamera();
     camera.updateProjectionMatrix();
+    pipeline.setQuality(webgl.quality);
+    studioWorld.scheduleCacheTrim();
     pipeline.resize(width, height, pixelRatio);
   }
 
@@ -153,6 +161,7 @@ export async function mountDigitalScene(
     window.removeEventListener('pointermove', onPointerMove);
     window.removeEventListener('pointerleave', onPointerLeave);
     unsubscribeForeground?.();
+    studioWorld.setDestinationCamera(null);
     // Shared StudioWorld & RenderPipeline persist across StrictMode remounts and route changes.
     const normalizedPath = window.location.pathname.replace(/\/index\.html$/, '/').replace(/\/?$/, '/');
     const stillInStudio =
@@ -184,12 +193,26 @@ export async function mountDigitalScene(
     dispose();
   }
 
+  async function prepareRoom(nextRoom: StudioRoomId) {
+    await studioWorld.ensureRoomReady(nextRoom);
+    if (disposed || !camera || !studioWorld.hasRoomReady(nextRoom)) return false;
+    const targetCamera = camera.clone();
+    applyDestinationStudioCamera(
+      targetCamera, digitalSceneConfig.rooms[nextRoom], 0, 0, narrow, finePointer, reducedMotion,
+      new THREE.Vector3(),
+    );
+    try {
+      await studioWorld.warmShadersForCamera(targetCamera, nextRoom);
+    } catch (error) {
+      if (!disposed) console.warn('Studio room will finish preparing on entry.', error);
+    }
+    return !disposed;
+  }
+
   function setRoom(nextRoom: StudioRoomId, immediate = false) {
     if (disposed) return;
     activeRoomId = nextRoom;
-    if (!studioWorld.hasRoomReady(nextRoom)) {
-      void studioWorld.ensureRoomReady(nextRoom);
-    }
+    refreshReflection = true;
     const destination = digitalSceneConfig.rooms[nextRoom];
     let targetYaw = destination.yaw;
     while (targetYaw - cameraState.yaw > Math.PI) targetYaw -= Math.PI * 2;
@@ -238,17 +261,15 @@ export async function mountDigitalScene(
 
     studioWorld.getCleanForegroundRoots().forEach(root => pipeline.addCleanForeground(root));
 
-    unsubscribeForeground = studioWorld.onForegroundLoaded(root => {
-      if (disposed) return;
-      pipeline.addCleanForeground(root);
-      webgl.renderImmediate('studio');
+    unsubscribeForeground = studioWorld.onForegroundLoaded(() => {
+      if (webgl.reducedMotion) webgl.renderImmediate('studio');
     });
 
     // Warm remaining rooms quietly once entering the 360° destination studio.
-    if (performanceProfile.eagerOptionalRooms) {
+    if (webgl.quality.eagerOptionalRooms && !webgl.conserveData) {
       cancelOptionalWarmup = scheduleIdleWork(
         () => studioWorld.scheduleWarmup(),
-        performanceProfile.backgroundWarmDelayMs,
+        webgl.quality.backgroundWarmDelayMs,
       );
     }
 
@@ -264,11 +285,10 @@ export async function mountDigitalScene(
       id: 'studio',
       hostElement: host,
       canvasClassName: 'digital-scene-canvas',
-      dprCap: isNarrow => (
-        Math.min(performanceProfile.dprCap, isNarrow
-          ? digitalSceneConfig.performance.mobileDpr
-          : digitalSceneConfig.performance.desktopDpr)
-      ),
+      canAdaptQuality: () => !cameraTween?.isActive(),
+      dprCap: isNarrow => isNarrow
+        ? digitalSceneConfig.performance.mobileDpr
+        : digitalSceneConfig.performance.desktopDpr,
       resize: resizeScene,
       update: updateScene,
       render: renderScene,
@@ -277,8 +297,9 @@ export async function mountDigitalScene(
         disposeResources();
       },
     });
+    studioWorld.setDestinationCamera(camera);
     webgl.activateScene('studio');
-    return { setRoom };
+    return { prepareRoom, setRoom };
   } catch (error) {
     dispose();
     throw error;

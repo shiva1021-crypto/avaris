@@ -198,11 +198,13 @@ export default function DigitalMarketingPage({
   initialRoom = 'marketing',
   navigate,
   suppressArrivalVeil = false,
+  onRoomChange,
   onSceneReady,
 }: {
   initialRoom?: StudioRoomId;
   navigate: (href: string) => void;
   suppressArrivalVeil?: boolean;
+  onRoomChange?: (room: StudioRoomId) => void;
   onSceneReady?: () => void;
 }) {
   const { ensureHost, getHost } = useStudioWebGL();
@@ -214,6 +216,8 @@ export default function DigitalMarketingPage({
   const sceneController = useRef<DigitalSceneController | null>(null);
   const activeRoom = useRef<StudioRoomId>(initialRoom);
   const turnTimer = useRef<number | undefined>(undefined);
+  const pendingRoom = useRef<StudioRoomId | null>(null);
+  const roomRequest = useRef(0);
   const onSceneReadyRef = useRef(onSceneReady);
   onSceneReadyRef.current = onSceneReady;
   const reportedSceneReady = useRef(false);
@@ -269,19 +273,34 @@ export default function DigitalMarketingPage({
     }, TURN_DURATION_MS);
   }, []);
 
-  const navigateToRoom = useCallback((nextRoom: StudioRoomId) => {
+  useEffect(() => { onRoomChange?.(room); }, [onRoomChange, room]);
+
+  const changeRoom = useCallback(async (nextRoom: StudioRoomId, pushHistory: boolean) => {
+    if (nextRoom === pendingRoom.current) return;
+    const request = ++roomRequest.current;
+    pendingRoom.current = null;
     if (nextRoom === activeRoom.current) return;
+    pendingRoom.current = nextRoom;
     try {
-      window.history.pushState(
-        { room: nextRoom },
-        '',
-        `${ROOM_META[nextRoom].path}${window.location.search}`,
-      );
-    } catch {
-      // Ignore history restriction if running in a sandboxed context.
+      const controller = sceneController.current;
+      if (controller && !await controller.prepareRoom(nextRoom)) return;
+      if (request !== roomRequest.current) return;
+      if (pushHistory) {
+        try {
+          window.history.pushState({ room: nextRoom }, '', ROOM_META[nextRoom].path + window.location.search);
+        } catch {
+          // The scene can still turn when history changes are unavailable.
+        }
+      }
+      applyRoom(nextRoom);
+    } finally {
+      if (request === roomRequest.current) pendingRoom.current = null;
     }
-    applyRoom(nextRoom);
   }, [applyRoom]);
+
+  const navigateToRoom = useCallback((nextRoom: StudioRoomId) => {
+    void changeRoom(nextRoom, true);
+  }, [changeRoom]);
 
   useEffect(() => {
     document.title = ROOM_META[initialRoom].pageTitle;
@@ -309,11 +328,9 @@ export default function DigitalMarketingPage({
       }
 
       gsap.fromTo(['.digital-hero-fade', '[data-studio-webgl-root]'],
-        { opacity: 1, scale: 1, filter: 'blur(0px)' },
+        { opacity: 1 },
         {
           opacity: 0.28,
-          scale: 1.045,
-          filter: 'blur(5px)',
           ease: 'none',
           immediateRender: false,
           scrollTrigger: {
@@ -382,11 +399,15 @@ export default function DigitalMarketingPage({
   useEffect(() => {
     const onPopState = () => {
       const target = roomFromPath(window.location.pathname);
-      if (target) applyRoom(target);
+      if (target) void changeRoom(target, false);
+      else {
+        roomRequest.current++;
+        pendingRoom.current = null;
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [applyRoom]);
+  }, [changeRoom]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -466,7 +487,12 @@ export default function DigitalMarketingPage({
       .then(mounted => {
         if (cancelled || !mounted) return;
         sceneController.current = mounted;
-        if (activeRoom.current !== initialRoom) mounted.setRoom(activeRoom.current, true);
+        const requestedRoom = activeRoom.current;
+        if (requestedRoom !== initialRoom) {
+          void mounted.prepareRoom(requestedRoom).then(ready => {
+            if (ready && !cancelled && requestedRoom === activeRoom.current) mounted.setRoom(requestedRoom, true);
+          });
+        }
         perfMark('mybi:dest-ready');
         perfMeasure('mybi:mount-to-ready', 'mybi:dest-mount', 'mybi:dest-ready');
         setStatus('ready');
@@ -479,6 +505,8 @@ export default function DigitalMarketingPage({
 
     return () => {
       cancelled = true;
+      roomRequest.current++;
+      pendingRoom.current = null;
       sceneController.current = null;
       controller.abort();
     };
@@ -490,7 +518,11 @@ export default function DigitalMarketingPage({
     event.preventDefault();
     if (menu.current?.open) menu.current.close();
     if (targetRoom) navigateToRoom(targetRoom);
-    else navigate(path);
+    else {
+      roomRequest.current++;
+      pendingRoom.current = null;
+      navigate(path);
+    }
   };
 
   const statusText = status === 'loading'

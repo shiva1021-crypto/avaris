@@ -1,8 +1,4 @@
-import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
-import { digitalSceneConfig } from '../digitalScene/config';
-import { getDevicePerformanceProfile, scheduleIdleWork } from '../performance/deviceProfile';
-
-export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Optimized.glb';
+export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Optimized.meshopt.glb';
 
 export type PreviewId =
   | 'business-marketing'
@@ -23,23 +19,10 @@ export interface PreloadedHomeLensAssets {
   fromCache: boolean;
 }
 
-const CACHE_NAME = 'mybi-home-lens-assets-v4';
-
-// Stage 1 assets: homepage boot depends ONLY on the cinema lens GLB.
-const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }> = [];
-
-// Stage 2 background warm-up (all destination assets warmed incrementally after homepage renders).
-const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
-  digitalSceneConfig.brandFilms.headphonesUrl,
-  digitalSceneConfig.brandFilms.screens.left,
-  digitalSceneConfig.brandFilms.screens.upperRight,
-  digitalSceneConfig.brandFilms.screens.lowerRight,
-  digitalSceneConfig.weddingsEvents.modelUrl,
-  digitalSceneConfig.aboutChair.modelUrl,
-];
+const CACHE_NAME = 'mybi-home-lens-assets-v5';
 
 const ASSET_ESTIMATED_BYTES: Record<string, number> = {
-  [HOME_LENS_MODEL_URL]: 6_060_000,
+  [HOME_LENS_MODEL_URL]: 4_306_000,
 };
 
 const memoryBufferCache = new Map<string, ArrayBuffer>();
@@ -52,7 +35,6 @@ let currentProgressState: HomeLensProgressState = {
 };
 
 let inFlightPreload: Promise<PreloadedHomeLensAssets> | null = null;
-let backgroundWarmStarted = false;
 
 function emitProgress(next: Partial<HomeLensProgressState>) {
   currentProgressState = {
@@ -210,110 +192,21 @@ async function fetchBinaryWithProgress(
   return { buffer, fromCache: false };
 }
 
-export function warmBackgroundStudioAssets() {
-  if (backgroundWarmStarted) return;
-  backgroundWarmStarted = true;
-  const profile = getDevicePerformanceProfile();
-  if (!profile.eagerOptionalRooms) return;
-
-  // Optional rooms are warmed one at a time only after the homepage has settled.
-  // This prevents GLB downloads and decoding from competing with the first visible frames.
-  scheduleIdleWork(() => {
-    void (async () => {
-      for (const url of STAGE2_BACKGROUND_URLS) {
-        try {
-          await preloadCachedBinary(url);
-        } catch {
-          // Optional room assets retry naturally when that room is opened.
-        }
-        await new Promise<void>(resolve => window.setTimeout(resolve, 220));
-      }
-    })();
-  }, profile.backgroundWarmDelayMs);
-}
-
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {
   if (inFlightPreload) return inFlightPreload;
 
-  const homeUrls = [HOME_LENS_MODEL_URL];
-  const perFileProgress = new Map<string, { loaded: number; total: number }>([
-    ...homeUrls.map(url => [url, { loaded: 0, total: ASSET_ESTIMATED_BYTES[url] ?? 100_000 }] as const),
-    ...STAGE1_STUDIO_URLS.map(item => [item.url, { loaded: 0, total: item.estimatedBytes }] as const),
-  ]);
-
-  const updateAggregateProgress = (anyFromCache: boolean) => {
-    let loadedSum = 0;
-    let totalSum = 0;
-    perFileProgress.forEach(entry => {
-      loadedSum += entry.loaded;
-      totalSum += entry.total;
-    });
-    const ratio = totalSum > 0 ? loadedSum / totalSum : 0;
-    emitProgress({
-      stage: 'fetching',
-      progress: Math.max(0.03, ratio * 0.8),
-      fromCache: anyFromCache,
-    });
-  };
-
   emitProgress({ stage: 'fetching', progress: 0.03 });
-
-  inFlightPreload = (async () => {
-    try {
-      let cachedHits = 0;
-      const totalFiles = homeUrls.length + STAGE1_STUDIO_URLS.length;
-
-      const homePromise = Promise.all(
-        homeUrls.map(async url => {
-          const estimated = ASSET_ESTIMATED_BYTES[url] ?? 100_000;
-          const result = await fetchBinaryWithProgress(url, estimated, (loaded, total) => {
-            perFileProgress.set(url, { loaded, total });
-            updateAggregateProgress(cachedHits > 0);
-          });
-          if (result.fromCache) {
-            cachedHits += 1;
-            updateAggregateProgress(true);
-          }
-          return [url, result] as const;
-        }),
-      );
-
-      // Option A: Preload core lightweight destination GLBs/masks during intro,
-      // never failing homepage boot if an optional room asset hiccups.
-      const studioStage1Promise = Promise.all(
-        STAGE1_STUDIO_URLS.map(async ({ url, estimatedBytes }) => {
-          try {
-            let hitFromCache = false;
-            await loadCachedBinary(url, (loaded, total, fromCache) => {
-              hitFromCache = fromCache;
-              perFileProgress.set(url, { loaded, total: Math.max(total, estimatedBytes) });
-              updateAggregateProgress(cachedHits > 0 || fromCache);
-            });
-            if (hitFromCache) {
-              cachedHits += 1;
-              updateAggregateProgress(true);
-            }
-          } catch {
-            perFileProgress.set(url, { loaded: estimatedBytes, total: estimatedBytes });
-            updateAggregateProgress(cachedHits > 0);
-          }
-        }),
-      );
-
-      const [homeResults] = await Promise.all([homePromise, studioStage1Promise]);
-      const resultMap = new Map(homeResults);
-      const modelResult = resultMap.get(HOME_LENS_MODEL_URL)!;
-
-      return {
-        modelBuffer: modelResult.buffer,
-        fromCache: cachedHits === totalFiles,
-      };
-    } catch (error) {
-      inFlightPreload = null;
-      emitProgress({ stage: 'error' });
-      throw error;
-    }
-  })();
-
+  inFlightPreload = fetchBinaryWithProgress(
+    HOME_LENS_MODEL_URL,
+    ASSET_ESTIMATED_BYTES[HOME_LENS_MODEL_URL],
+    (loaded, total) => emitProgress({ progress: Math.max(0.03, loaded / total * 0.8) }),
+  ).then(result => {
+    emitProgress({ progress: 0.8, fromCache: result.fromCache });
+    return { modelBuffer: result.buffer, fromCache: result.fromCache };
+  }).catch(error => {
+    inFlightPreload = null;
+    emitProgress({ stage: 'error' });
+    throw error;
+  });
   return inFlightPreload;
 }

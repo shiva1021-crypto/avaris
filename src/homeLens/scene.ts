@@ -4,7 +4,6 @@ import type { StudioWebGLController } from '../webgl/types';
 import {
   preloadHomeLensAssets,
   reportHomeLensStage,
-  warmBackgroundStudioAssets,
   type PreviewId,
 } from './assets';
 import { homeLensConfig } from './config';
@@ -26,9 +25,12 @@ import {
   fullFrameCompositeVertexShader,
 } from '../transitions/shaders/opticalDistortion';
 import type { LensApertureRefs } from '../transitions/LensPortalTransition';
-import { acquireTransitionController, type TransitionFrameOutput } from '../transitions/TransitionController';
+import { acquireTransitionController, type TransitionController, type TransitionFrameOutput } from '../transitions/TransitionController';
 import { perfMark, perfMeasure } from '../transitions/perfMarks';
-import { getDevicePerformanceProfile, scheduleIdleWork } from '../performance/deviceProfile';
+import { scheduleIdleWork } from '../performance/deviceProfile';
+import type { StudioWorld } from '../studioWorld/types';
+import type { StudioRoomId } from '../digitalScene/config';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
 const BASE_EXPOSURE = 1.18;
 
@@ -111,21 +113,19 @@ export async function mountHomeLensScene(
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches;
-  const performanceProfile = getDevicePerformanceProfile();
   const finePointer = matchMedia('(pointer: fine)').matches;
   let prefersReducedMotion = webgl.reducedMotion;
   const shouldReveal = !(options.deferReveal && !prefersReducedMotion);
   let disposed = false;
 
   const renderer = webgl.renderer;
+  const environmentReady = webgl.prepareSharedRoomEnvironment();
   let currentExposure = shouldReveal ? BASE_EXPOSURE : 0.28;
   const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0a0a0a);
 
-  const environmentTarget = webgl.getSharedRoomEnvironment();
-  scene.environment = environmentTarget.texture;
   scene.environmentIntensity = 0.48;
 
   const camera = new THREE.PerspectiveCamera(
@@ -139,7 +139,7 @@ export async function mountHomeLensScene(
   camera.position.copy(heroCamPos);
   camera.lookAt(heroCamLook);
 
-  const loader = new GLTFLoader();
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
   perfMark('mybi:lens-fetch-start');
   const { modelBuffer } = await preloadHomeLensAssets();
   perfMark('mybi:lens-fetch-end');
@@ -154,6 +154,8 @@ export async function mountHomeLensScene(
   perfMark('mybi:lens-parse-end');
   perfMeasure('mybi:lens-parse', 'mybi:lens-parse-start', 'mybi:lens-parse-end');
 
+  await environmentReady;
+
   // Obsidian 1x1 placeholder texture used only while iris is closed; never displayed visually.
   const emptyPortalTexture = new THREE.DataTexture(new Uint8Array([3, 4, 7, 255]), 1, 1, THREE.RGBAFormat);
   emptyPortalTexture.colorSpace = THREE.LinearSRGBColorSpace;
@@ -165,12 +167,20 @@ export async function mountHomeLensScene(
     throw abortError();
   }
 
+  scene.environment = webgl.getSharedRoomEnvironment();
   const model = gltf.scene;
   let irisBackZ = Number.POSITIVE_INFINITY;
+  const lensTextures = new Set<THREE.Texture>([scene.environment]);
 
+  const animatedTransforms = new Set(
+    gltf.animations.flatMap(clip => clip.tracks.flatMap(track => {
+      const binding = THREE.PropertyBinding.parseTrackName(track.name);
+      return binding.propertyName === 'morphTargetInfluences' ? [] : [binding.nodeName];
+    })),
+  );
   model.traverse(object => {
     if (!(object instanceof THREE.Mesh)) return;
-    if (!object.name.startsWith('Iris_Blade_')) {
+    if (!animatedTransforms.has(object.name) && !animatedTransforms.has(object.uuid)) {
       object.updateMatrix();
       object.matrixAutoUpdate = false;
     }
@@ -178,7 +188,8 @@ export async function mountHomeLensScene(
     const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
     meshMaterials.forEach(material => {
       Object.values(material).forEach(value => {
-        if (value instanceof THREE.Texture) {
+        if (value instanceof THREE.Texture && !lensTextures.has(value)) {
+          lensTextures.add(value);
           value.anisotropy = Math.max(value.anisotropy, maxAnisotropy);
           value.needsUpdate = true;
         }
@@ -213,20 +224,25 @@ export async function mountHomeLensScene(
 
   const mixer = new THREE.AnimationMixer(model);
   const openDuration = openClip.duration;
+  const closeDuration = closeClip.duration;
   const openAction = mixer.clipAction(openClip);
   const closeAction = mixer.clipAction(closeClip);
-  openAction.setLoop(THREE.LoopOnce, 1);
-  openAction.clampWhenFinished = true;
-  closeAction.setLoop(THREE.LoopOnce, 1);
-  closeAction.clampWhenFinished = true;
+  let activeIrisAction: THREE.AnimationAction | undefined;
+  let irisOpenTime = 0;
 
-  openAction.reset();
-  openAction.enabled = true;
-  openAction.setEffectiveWeight(1);
-  openAction.play();
-  openAction.paused = true;
-  openAction.time = 0;
-  mixer.update(0);
+  function sampleIris(action: THREE.AnimationAction, time: number) {
+    if (action !== activeIrisAction) {
+      activeIrisAction?.stop();
+      action.reset().setLoop(THREE.LoopOnce, 1).setEffectiveWeight(1).play();
+      action.paused = true;
+      activeIrisAction = action;
+    }
+    action.time = time;
+    irisOpenTime = action === openAction ? time : openDuration * (1 - time / closeDuration);
+    mixer.update(0);
+  }
+
+  sampleIris(openAction, 0);
 
   const rawLensBounds = new THREE.Box3().setFromObject(model);
   const rawLensSize = rawLensBounds.getSize(new THREE.Vector3());
@@ -298,12 +314,14 @@ export async function mountHomeLensScene(
   rightLight.position.set(6.8, 0.4, 3.6);
   scene.add(ambient, topLight, bottomLight, leftLight, rightLight);
 
-  const studioWorld = acquireStudioWorld(webgl, mobile);
-  const transitionController = acquireTransitionController(webgl, studioWorld, mobile);
-  transitionController.applyOpticalPreset('steven-reference');
+  let studioWorld: StudioWorld | undefined;
+  let transitionController: TransitionController | undefined;
   let livePortal: LiveStudioPortal | undefined;
   let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
-  let backgroundWorkStarted = false;
+  let cancelPortalWarmup: (() => void) | undefined;
+  let homePreviewPrepared = false;
+  let reverseSourceCamera: THREE.PerspectiveCamera | null = null;
+  let cancelOptionalWarmup: (() => void) | undefined;
   let latestFrameOut: TransitionFrameOutput | null = null;
 
   // Lazy Full-Frame compositor resources (allocated ONLY if scope === 'full-frame' is enabled).
@@ -316,6 +334,7 @@ export async function mountHomeLensScene(
   let fullFrameTargetWarm = false;
   let fullFrameProgramWarm = false;
   let fullFrameCompositeRecorded = false;
+  let reverseCompositeRecorded = false;
   let firstVisibleCameraFrameRecorded = false;
   const unregisterFullFrameContextRestore = webgl.registerContextRestore(() => {
     fullFrameTargetWarm = false;
@@ -369,7 +388,7 @@ export async function mountHomeLensScene(
   let cycleStartElapsed: number | null = null;
   let activeCycleSlot = 0;
   let lastCycleBucket = 0;
-  let holdingReadyPreview = false;
+  const irisCyclePeriod = Math.PI * 2 / 1.45;
   let currentCyclePage: PreviewId = 'business-marketing';
   let firstLensRendered = false;
   let firstPortalRendered = false;
@@ -392,7 +411,7 @@ export async function mountHomeLensScene(
   let unregisterScene: (() => void) | undefined;
 
   function onPointerMove(event: PointerEvent) {
-    if (!finePointer || prefersReducedMotion || disposed || transitionController.isLockedForExplore()) return;
+    if (!finePointer || prefersReducedMotion || disposed || transitionController?.isLockedForExplore()) return;
     pointerTargetX = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
     pointerTargetY = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
   }
@@ -412,7 +431,7 @@ export async function mountHomeLensScene(
     }
   }
 
-  transitionController.setFullFramePrewarmHandler((width, height) => {
+  function prewarmFullFrame(width: number, height: number) {
     if (disposed) return;
     ensureFullFrameCompositor(width, height);
     if (fullFramePassScene && fullFramePassCamera) {
@@ -424,28 +443,56 @@ export async function mountHomeLensScene(
         const previousTarget = renderer.getRenderTarget();
         const previousClearColor = renderer.getClearColor(new THREE.Color());
         const previousClearAlpha = renderer.getClearAlpha();
+        const previousToneMapping = renderer.toneMapping;
+        const previousColorSpace = renderer.outputColorSpace;
         try {
           renderer.setRenderTarget(fullFrameTarget);
           renderer.setClearColor(0x000000, 0);
-          renderer.clear(true, true, false);
+          renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+          renderer.toneMapping = THREE.NoToneMapping;
+          renderer.render(scene, camera);
           fullFrameTargetWarm = true;
         } finally {
           renderer.setRenderTarget(previousTarget);
+          renderer.toneMapping = previousToneMapping;
+          renderer.outputColorSpace = previousColorSpace;
           renderer.setClearColor(previousClearColor, previousClearAlpha);
         }
       }
     }
-  });
+  }
+
+  function ensureStudio() {
+    if (!studioWorld) studioWorld = acquireStudioWorld(webgl, mobile);
+    if (!transitionController) {
+      transitionController = acquireTransitionController(webgl, studioWorld, mobile);
+      transitionController.applyOpticalPreset('steven-reference');
+      transitionController.setFullFramePrewarmHandler(prewarmFullFrame);
+      const { width, height, pixelRatio } = webgl.getCssDimensions();
+      transitionController.resize(width, height, pixelRatio);
+    }
+    return { world: studioWorld, controller: transitionController };
+  }
 
   function explore(path?: string) {
-    if (transitionController.isLockedForExplore() || disposed) return;
+    const controller = transitionController;
+    firstVisibleCameraFrameRecorded = false;
+    if (controller?.isLockedForExplore() || disposed) return;
+    if (!controller) {
+      transitionCommitted = false;
+      commitNavigation(path ?? '/services/');
+      return;
+    }
     const matchedPreview = path
       ? CYCLE_ORDER.find(id => cyclePaths[id] === path)
       : undefined;
 
-    if (!path && (!livePortal?.isReady() || !livePortal.hasRoomReady(currentCyclePage))) {
+    if (!path && !livePortal && !livePortalPromise) {
+      transitionCommitted = false;
+      commitNavigation('/services/');
       return;
     }
+    if (!path && (!livePortal?.isReady() || !livePortal.hasRoomReady(currentCyclePage))) return;
 
     perfMark('mybi:explore-click');
     transitionCommitted = false;
@@ -455,7 +502,7 @@ export async function mountHomeLensScene(
     const targetRoomId = PREVIEW_TO_ROOM[lockedPreviewId];
 
     setDiagnosticLockedDestination(targetPath);
-    transitionStartOpenTime = openAction.time;
+    transitionStartOpenTime = irisOpenTime;
     transitionStartPosY = lensHolder.position.y;
     transitionStartRotX = lensHolder.rotation.x;
     transitionStartRotY = lensHolder.rotation.y;
@@ -464,7 +511,7 @@ export async function mountHomeLensScene(
     if (!livePortal) {
       if (livePortalPromise) {
         void livePortalPromise.then(portal => {
-          if (disposed || signal.aborted || transitionController.isLockedForExplore()) return;
+          if (disposed || signal.aborted || controller.isLockedForExplore()) return;
           if (!portal) {
             Promise.resolve(options.onTransitionStart?.(targetPath)).finally(() => commitNavigation(targetPath));
             return;
@@ -472,7 +519,7 @@ export async function mountHomeLensScene(
           if (portal.hasRoomReady(lockedPreviewId)) {
             portal.setRoom(lockedPreviewId);
           }
-          void transitionController.startTransition({
+          void controller.startTransition({
             previewId: lockedPreviewId,
             roomId: targetRoomId,
             targetPath,
@@ -499,7 +546,7 @@ export async function mountHomeLensScene(
       livePortal.setRoom(lockedPreviewId);
     }
 
-    void transitionController.startTransition({
+    void controller.startTransition({
       previewId: lockedPreviewId,
       roomId: targetRoomId,
       targetPath,
@@ -520,29 +567,56 @@ export async function mountHomeLensScene(
   function activate() {
     if (disposed) return;
     webgl.activateScene('home');
-    webgl.renderImmediate('home');
   }
 
-  function returnFromStudio(roomId: import('../digitalScene/config').StudioRoomId) {
-    if (disposed || !livePortal) return false;
+  async function prepareReturn(roomId: StudioRoomId) {
+    if (disposed || webgl.reducedMotion) return;
+    cancelPortalWarmup?.();
+    cancelPortalWarmup = undefined;
+    const { world, controller } = ensureStudio();
+    const portal = await preparePortal(roomId);
+    if (!portal || disposed) return;
+    await world.ensureRoomReady(roomId);
+    portal.setQuality(webgl.quality);
+    portal.setStudioRoom(roomId);
+    portal.renderPortal(0, webgl.elapsed, true);
+    await controller.prewarmTransitionResources(roomId);
+    reverseSourceCamera = world.getDestinationCamera()?.clone() ?? null;
+  }
+
+  function returnFromStudio(roomId: StudioRoomId) {
+    if (disposed || webgl.reducedMotion || !livePortal || !transitionController) return false;
     const previewId = (Object.entries(PREVIEW_TO_ROOM) as Array<[PreviewId, import('../digitalScene/config').StudioRoomId]>)
       .find(([, room]) => room === roomId)?.[0] ?? 'business-marketing';
     currentCyclePage = previewId;
     lockedPreviewId = previewId;
-    transitionStartOpenTime = openDuration * 0.96;
-    transitionStartPosY = baseLensY;
-    transitionStartRotX = 0;
-    transitionStartRotY = 0;
-    transitionStartRotZ = 0;
-    firstVisibleCameraFrameRecorded = false;
+    activeCycleSlot = CYCLE_ORDER.indexOf(previewId);
+    camera.position.copy(heroCamPos);
+    camera.lookAt(heroCamLook);
+    camera.updateMatrixWorld(true);
+    latestFrameOut = null;
+    lastGlobalElapsed = webgl.elapsed;
+    firstVisibleCameraFrameRecorded = true;
+    reverseCompositeRecorded = false;
     const started = transitionController.startReverseTransition({
       previewId,
       roomId,
       portalCamera: livePortal.camera,
       homeCamera: camera,
-      onComplete: options.onReturnComplete,
+      destinationCamera: reverseSourceCamera,
+      onComplete: () => {
+        cycleStartElapsed = sceneElapsed + 0.25;
+        lastCycleBucket = 0;
+        previewDisc.visible = false;
+        options.onReturnComplete?.();
+        startBackgroundWork();
+      },
     });
-    if (started) activate();
+    reverseSourceCamera = null;
+    if (started) {
+      options.onCameraMovementStart?.();
+      activate();
+    }
     return started;
   }
 
@@ -550,12 +624,12 @@ export async function mountHomeLensScene(
     if (disposed) return;
     prefersReducedMotion = reducedMotion;
     lastGlobalElapsed = globalElapsed;
-    sceneElapsed += delta;
+    if (delta > 0) sceneElapsed += webgl.getLastFrameIntervalMs() / 1000;
 
     // Advance the shared destination world exactly once per frame.
-    studioWorld.step(webgl.frameIndex, delta, globalElapsed, reducedMotion);
+    if (livePortal) studioWorld?.step(webgl.frameIndex, delta, globalElapsed, reducedMotion);
 
-    const activePhase = transitionController.getPhase();
+    const activePhase = transitionController?.getPhase() ?? 'IDLE';
     const lockedInTransition = activePhase !== 'IDLE' && activePhase !== 'DESTINATION';
 
     if (!lockedInTransition) {
@@ -577,8 +651,7 @@ export async function mountHomeLensScene(
 
         if (!liveReady || !firstPortalRendered || !livePortal) {
           // Keep physical iris strictly shut until live StudioWorld portal renders its first frame.
-          openAction.paused = true;
-          openAction.time = 0;
+          sampleIris(openAction, 0);
           setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
           previewMaterial.uniforms.previewOpacity.value = 0;
           previewMaterial.uniforms.detailZoom.value = 0;
@@ -588,44 +661,30 @@ export async function mountHomeLensScene(
         } else {
           if (cycleStartElapsed === null) {
             cycleStartElapsed = sceneElapsed;
+            perfMark('mybi:iris-idle-cycle-start');
           }
-          irisCyclePhase = Math.max(0, sceneElapsed - cycleStartElapsed) * 1.45;
-          const cycle = 0.5 - 0.5 * Math.cos(irisCyclePhase);
-          let easedIris = Math.pow(cycle, 0.58);
-
-          const cycleBucket = Math.floor(irisCyclePhase / (Math.PI * 2));
+          irisCyclePhase = Math.max(0, sceneElapsed - cycleStartElapsed);
+          const cycleBucket = Math.floor(irisCyclePhase / irisCyclePeriod);
+          const cycleTime = irisCyclePhase % irisCyclePeriod;
           if (cycleBucket !== lastCycleBucket) {
             lastCycleBucket = cycleBucket;
             const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
-            const nextCandidate = CYCLE_ORDER[nextSlot];
-            const nextRoomId = PREVIEW_TO_ROOM[nextCandidate];
-            const candidateReady = Boolean(
-              livePortal.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(nextRoomId),
-            );
-            if (candidateReady) {
+            const nextPreview = CYCLE_ORDER[nextSlot];
+            if (cycleBucket > 0 && livePortal.hasRoomReady(nextPreview) &&
+                studioWorld?.isTransitionWarmReady(PREVIEW_TO_ROOM[nextPreview])) {
               activeCycleSlot = nextSlot;
-              currentCyclePage = nextCandidate;
-              holdingReadyPreview = false;
-            } else {
-              // Keep displaying current ready destination instead of closing onto an unready room.
-              holdingReadyPreview = true;
-            }
-          } else if (holdingReadyPreview) {
-            const nextSlot = (activeCycleSlot + 1) % CYCLE_ORDER.length;
-            const nextCandidate = CYCLE_ORDER[nextSlot];
-            if (livePortal.hasRoomReady(nextCandidate) && studioWorld.isTransitionWarmReady(PREVIEW_TO_ROOM[nextCandidate])) {
-              activeCycleSlot = nextSlot;
-              currentCyclePage = nextCandidate;
-              holdingReadyPreview = false;
-            } else {
-              easedIris = Math.max(easedIris, 0.82);
+              currentCyclePage = nextPreview;
             }
           }
-
-          openAction.paused = true;
-          openAction.time = openDuration * (0.92 * easedIris);
+          // The original clips meet at the fully open and fully closed poses.
+          const closeStart = irisCyclePeriod - closeDuration / 1.4;
+          if (cycleTime >= closeStart) {
+            sampleIris(closeAction, Math.min(closeDuration, (cycleTime - closeStart) * 1.4));
+          } else {
+            sampleIris(openAction, Math.min(openDuration, cycleTime * 1.45));
+          }
           setDiagnosticPreviewRoom(PREVIEW_TO_ROOM[currentCyclePage]);
-          const portalVisible = easedIris > 0.015;
+          const portalVisible = irisOpenTime > openDuration * 0.015;
           previewMaterial.uniforms.previewOpacity.value = portalVisible ? 1 : 0;
           previewMaterial.uniforms.detailZoom.value = 0;
           previewMaterial.uniforms.uProjectionAlignment.value = 0;
@@ -651,21 +710,17 @@ export async function mountHomeLensScene(
             firstPortalRendered = true;
             perfMark('mybi:first-portal-render');
           }
-          openAction.paused = true;
-          openAction.time = openDuration * 0.88;
+          sampleIris(openAction, openDuration * 0.88);
           previewMaterial.uniforms.previewMap.value = livePortal.texture;
           previewMaterial.uniforms.uNeedsEncode.value = 0;
           previewMaterial.uniforms.previewOpacity.value = 1;
           previewDisc.visible = true;
         } else {
-          openAction.paused = true;
-          openAction.time = 0;
+          sampleIris(openAction, 0);
           previewMaterial.uniforms.previewOpacity.value = 0;
           previewDisc.visible = false;
         }
       }
-
-      mixer.update(delta);
 
       const revealMult = revealActive && revealProgress < 1
         ? (() => {
@@ -710,9 +765,7 @@ export async function mountHomeLensScene(
         previewMaterial.uniforms.previewOpacity.value = 1;
         previewDisc.visible = true;
       } else {
-        openAction.paused = true;
-        openAction.time = 0;
-        mixer.update(0);
+        sampleIris(openAction, 0);
         previewMaterial.uniforms.previewOpacity.value = 0;
         previewDisc.visible = false;
       }
@@ -722,8 +775,15 @@ export async function mountHomeLensScene(
     }
 
     // APPROACH or CROSSOVER: render ONLY the single authoritative destination target (no livePortal duplicate pass).
-    const preDiag = transitionController.getDiagnostics();
-    const roughU = Math.min(1, preDiag.progress || (preDiag.elapsedTransitionTime / transitionController.getDuration()));
+    if (!transitionController) return;
+    const roughU = transitionController.getProgress();
+    const reversing = transitionController.isReversing();
+    if (reversing) {
+      transitionStartPosY = baseLensY + Math.sin(sceneElapsed * 0.82) * 0.038;
+      transitionStartRotX = Math.cos(sceneElapsed * 0.42) * 0.032 + pointerY * 0.08;
+      transitionStartRotY = Math.sin(sceneElapsed * 0.55) * 0.055 + pointerX * 0.13;
+      transitionStartRotZ = pointerX * -0.02;
+    }
     const roughAlign = Math.max(0, Math.min(1, roughU / 0.24));
     const alignS = roughAlign * roughAlign * (3 - 2 * roughAlign);
     const roughIris = Math.max(0, Math.min(1, roughU / 0.22));
@@ -736,16 +796,17 @@ export async function mountHomeLensScene(
       transitionStartRotY * (1 - alignS),
       transitionStartRotZ * (1 - alignS),
     );
-    openAction.enabled = true;
-    openAction.paused = true;
-    openAction.time = THREE.MathUtils.lerp(transitionStartOpenTime, openDuration * 0.96, irisS);
-    mixer.update(0);
+    if (reversing) {
+      sampleIris(closeAction, closeDuration * THREE.MathUtils.clamp(1 - roughU / 0.35, 0, 1));
+    } else {
+      sampleIris(openAction, THREE.MathUtils.lerp(transitionStartOpenTime, openDuration * 0.96, irisS));
+    }
 
     const frameOut = transitionController.stepHomeTransition(delta, globalElapsed, camera, apertureRefs);
     latestFrameOut = frameOut;
 
-    previewDisc.visible = true;
-    previewMaterial.uniforms.previewOpacity.value = 1;
+    previewDisc.visible = frameOut.phase !== 'IDLE' && (!reversing || irisOpenTime > 0);
+    previewMaterial.uniforms.previewOpacity.value = previewDisc.visible ? 1 : 0;
     previewMaterial.uniforms.detailZoom.value = frameOut.detailZoom;
     previewMaterial.uniforms.uProjectionAlignment.value = frameOut.projectionAlignment;
     previewMaterial.uniforms.uDrawingBufferResolution.value.set(
@@ -762,27 +823,28 @@ export async function mountHomeLensScene(
 
   function renderScene(activeRenderer: THREE.WebGLRenderer) {
     if (disposed) return;
-    const phase = transitionController.getPhase();
-    if (phase === 'CROSSOVER') {
-      transitionController.renderCrossoverToScreen(lastGlobalElapsed);
+    const phase = transitionController?.getPhase() ?? 'IDLE';
+    const reversing = transitionController?.isReversing() ?? false;
+    if (phase === 'CROSSOVER' || (reversing && !latestFrameOut && transitionController?.getProgress() === 1)) {
+      transitionController?.renderCrossoverToScreen(lastGlobalElapsed);
       return;
     }
     if (
       phase === 'APPROACH' &&
-      (!latestFrameOut || Math.abs(latestFrameOut.progress - transitionController.getDiagnostics().progress) > 0.0005)
+      (!latestFrameOut || Math.abs(latestFrameOut.progress - (transitionController?.getProgress() ?? 0)) > 0.0005)
     ) {
       updateScene(0, lastGlobalElapsed, prefersReducedMotion);
     }
 
-    const opticalState = transitionController.getOpticalUniformState();
+    const opticalState = transitionController?.getOpticalUniformState();
     const useFullFrame =
       phase === 'APPROACH' &&
-      opticalState.active &&
-      opticalState.scope === 'full-frame' &&
-      opticalState.qualityTier > 0 &&
+      (reversing || (opticalState?.active &&
+        opticalState.scope === 'full-frame' &&
+        opticalState.qualityTier > 0)) &&
       Boolean(latestFrameOut?.destinationTexture);
 
-    if (useFullFrame && latestFrameOut) {
+    if (useFullFrame && latestFrameOut && opticalState) {
       const targetW = Math.max(1, latestFrameOut.drawingBufferWidth);
       const targetH = Math.max(1, latestFrameOut.drawingBufferHeight);
       ensureFullFrameCompositor(targetW, targetH);
@@ -813,6 +875,10 @@ export async function mountHomeLensScene(
 
         // 2. Single-pass Full-Frame Optical Composite -> Screen (zero double tone-mapping, zero double warp).
         applyOpticalUniformState(fullFrameMaterial.uniforms, opticalState);
+        if (reversing && !opticalState.active && latestFrameOut.metrics) {
+          const { x, y } = latestFrameOut.metrics.projectedCenterUv;
+          fullFrameMaterial.uniforms.uOpticalCenter.value.set(x, y);
+        }
         fullFrameMaterial.uniforms.uHomeFrame.value = fullFrameTarget.texture;
         fullFrameMaterial.uniforms.uDestinationFrame.value = latestFrameOut.destinationTexture;
         fullFrameMaterial.uniforms.uResolution.value.set(targetW, targetH);
@@ -843,10 +909,18 @@ export async function mountHomeLensScene(
 
         activeRenderer.toneMapping = prevToneMapping;
         activeRenderer.toneMappingExposure = prevExposure;
-        if (!fullFrameCompositeRecorded) {
+        if (reversing && opticalState.active && !reverseCompositeRecorded) {
+          reverseCompositeRecorded = true;
+          perfMark('mybi:first-reverse-full-frame-composite', {
+            progress: latestFrameOut.progress,
+            radialBlur: opticalState.radialBlurEffective,
+            samples: opticalState.radialBlurSamples,
+          });
+        }
+        if (!reversing && !fullFrameCompositeRecorded) {
           fullFrameCompositeRecorded = true;
           perfMark('mybi:first-full-frame-composite', {
-            presetId: transitionController.getOpticalConfig().presetId,
+            presetId: transitionController?.getOpticalConfig().presetId ?? 'steven-reference',
             scope: opticalState.scope,
             qualityTier: opticalState.qualityTier,
             radialBlurEffective: opticalState.radialBlurEffective,
@@ -903,7 +977,9 @@ export async function mountHomeLensScene(
 
   function resizeScene(width: number, height: number, pixelRatio: number) {
     if (disposed) return;
-    transitionController.resize(width, height, pixelRatio);
+    livePortal?.setQuality(webgl.quality);
+    studioWorld?.scheduleCacheTrim();
+    transitionController?.resize(width, height, pixelRatio);
 
     const portraitFrame = width < 768;
     camera.fov = portraitFrame ? 42 : 40;
@@ -927,7 +1003,7 @@ export async function mountHomeLensScene(
       baseScale = 3.22;
     }
 
-    if (!transitionController.isLockedForExplore()) {
+    if (!transitionController?.isLockedForExplore()) {
       const revealMult = revealActive && revealProgress < 1
         ? 0.96 + 0.04 * (1 - Math.pow(1 - revealProgress, 3))
         : 1;
@@ -941,11 +1017,13 @@ export async function mountHomeLensScene(
   function disposeResources() {
     if (disposed) return;
     disposed = true;
-    transitionController.setFullFramePrewarmHandler(null);
+    cancelPortalWarmup?.();
+    cancelOptionalWarmup?.();
+    transitionController?.setFullFramePrewarmHandler(null);
     setDiagnosticLockedDestination(null);
-    const activePhase = transitionController.getPhase();
+    const activePhase = transitionController?.getPhase();
     if (activePhase === 'PREPARING' || activePhase === 'APPROACH') {
-      transitionController.cancelToIdle();
+      transitionController?.cancelToIdle();
     }
     if (finePointer) {
       window.removeEventListener('pointermove', onPointerMove);
@@ -1007,6 +1085,26 @@ export async function mountHomeLensScene(
   await renderer.compileAsync(scene, camera);
   perfMark('mybi:lens-compile-end');
   perfMeasure('mybi:lens-compile', 'mybi:lens-compile-start', 'mybi:lens-compile-end');
+  perfMark('mybi:lens-texture-upload-start');
+  for (const texture of lensTextures) {
+    if (signal.aborted) break;
+    // Give the intro a paint opportunity between individual uploads.
+    await new Promise<void>(resolve => {
+      const resume = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const frame = requestAnimationFrame(() => window.setTimeout(resume, 0));
+      function onAbort() {
+        cancelAnimationFrame(frame);
+        resume();
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    if (signal.aborted) break;
+    renderer.initTexture(texture);
+  }
+  perfMeasure('mybi:lens-texture-upload', 'mybi:lens-texture-upload-start');
   if (signal.aborted) {
     disposeResources();
     throw abortError();
@@ -1022,7 +1120,7 @@ export async function mountHomeLensScene(
     id: 'home',
     hostElement: host,
     canvasClassName: 'home-lens-canvas',
-    dprCap: () => performanceProfile.dprCap,
+    dprCap: () => webgl.quality.dprCap,
     resize: resizeScene,
     update: updateScene,
     render: renderScene,
@@ -1036,75 +1134,86 @@ export async function mountHomeLensScene(
       }
     },
     onContextRestored: restoredRenderer => {
-      scene.environment = webgl.getSharedRoomEnvironment().texture;
+      scene.environment = webgl.getSharedRoomEnvironment();
       restoredRenderer.initTexture(emptyPortalTexture);
     },
     dispose: () => {
       disposeResources();
     },
   });
-  webgl.activateScene('home');
   reportHomeLensStage('ready', 1);
 
-  function startBackgroundWork() {
-    if (disposed || backgroundWorkStarted) return;
-    backgroundWorkStarted = true;
-    // Begin the portal when the intro reveals the homepage, not while the first
-    // visible lens frame is parsing and compiling.
-    livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
+  function preparePortal(roomId: StudioRoomId = 'marketing') {
+    if (livePortalPromise) return livePortalPromise;
+    const { world } = ensureStudio();
+    livePortalPromise = createLiveStudioPortal(webgl, world, mobile, signal, roomId)
       .then(async portal => {
         if (disposed || signal.aborted) {
           portal.dispose();
           return undefined;
         }
         livePortal = portal;
-        livePortal.setRoom(currentCyclePage);
-        livePortal.renderPortal(0, webgl.elapsed, true);
-        try {
-          await transitionController.prewarmTransitionResources(PREVIEW_TO_ROOM[currentCyclePage]);
-        } catch (error) {
-          console.error('The homepage transition could not prewarm destination resources.', error);
+        return portal;
+      })
+      .catch(error => {
+        livePortalPromise = null;
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          console.warn('Live studio portal unavailable.', error);
         }
-        if (!disposed) options.onTransitionResourcesReady?.();
-        if (!firstPortalRendered) {
-          firstPortalRendered = true;
-          perfMark('mybi:first-portal-render');
-        }
-        if (prefersReducedMotion && livePortal.hasRoomReady('business-marketing')) {
-          openAction.paused = true;
-          openAction.time = openDuration * 0.88;
-          mixer.update(0);
-          previewMaterial.uniforms.previewMap.value = livePortal.texture;
+        return undefined;
+      });
+    return livePortalPromise;
+  }
+
+  function startBackgroundWork() {
+    if (disposed || homePreviewPrepared || cancelPortalWarmup) return;
+    cancelPortalWarmup = scheduleIdleWork(() => {
+      cancelPortalWarmup = undefined;
+      if (disposed || signal.aborted || homePreviewPrepared) return;
+      homePreviewPrepared = true;
+      void options.onTransitionStart?.(cyclePaths[currentCyclePage]);
+      void preparePortal().then(async portal => {
+        if (!portal || disposed) return;
+        await studioWorld?.ensureRoomReady(PREVIEW_TO_ROOM[currentCyclePage]);
+        if (disposed) return;
+        portal.setRoom(currentCyclePage);
+        perfMark('mybi:portal-first-render-start');
+        portal.renderPortal(0, webgl.elapsed, true);
+        perfMeasure('mybi:portal-first-render', 'mybi:portal-first-render-start');
+        firstPortalRendered = true;
+        perfMark('mybi:first-portal-render');
+        if (prefersReducedMotion) {
+          sampleIris(openAction, openDuration * 0.88);
+          previewMaterial.uniforms.previewMap.value = portal.texture;
           previewMaterial.uniforms.uNeedsEncode.value = 0;
           previewMaterial.uniforms.previewOpacity.value = 1;
           previewDisc.visible = true;
           webgl.renderImmediate('home');
         }
-        warmBackgroundStudioAssets();
-        if (performanceProfile.eagerOptionalRooms) {
-          scheduleIdleWork(
-            () => studioWorld.scheduleWarmup(),
-            performanceProfile.backgroundWarmDelayMs,
+        try {
+          await transitionController?.prewarmTransitionResources(PREVIEW_TO_ROOM[currentCyclePage]);
+        } catch (error) {
+          console.warn('Transition preparation did not complete.', error);
+        }
+        if (disposed) return;
+        if (webgl.quality.eagerOptionalRooms && !webgl.conserveData) {
+          cancelOptionalWarmup = scheduleIdleWork(
+            () => studioWorld?.scheduleWarmup(),
+            webgl.quality.backgroundWarmDelayMs,
           );
         }
-        return portal;
-      })
-      .catch(error => {
-        if (!(error instanceof DOMException && error.name === 'AbortError')) {
-          console.warn('Live water-drop portal unavailable; keeping iris closed.', error);
-        }
+      }).finally(() => {
         if (!disposed) options.onTransitionResourcesReady?.();
-        return undefined;
       });
+    }, options.deferReveal ? 700 : 120, () => true, 0);
   }
-
-  if (shouldReveal) startBackgroundWork();
 
   function startLabTransition(path?: string, startPaused = false) {
     if (disposed) return;
+    if (!transitionController) return;
     transitionController.setPaused(startPaused);
     if (startPaused) {
-      transitionController.scrubTo(transitionController.getDiagnostics().progress || 0);
+      transitionController.scrubTo(transitionController.getProgress());
     }
     explore(path);
   }
@@ -1121,6 +1230,7 @@ export async function mountHomeLensScene(
     reveal,
     explore,
     activate,
+    prepareReturn,
     returnFromStudio,
   };
 }

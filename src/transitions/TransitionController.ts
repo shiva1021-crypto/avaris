@@ -46,6 +46,7 @@ export interface ReverseTransitionStartRequest {
   roomId: StudioRoomId;
   portalCamera: THREE.PerspectiveCamera;
   homeCamera: THREE.PerspectiveCamera;
+  destinationCamera?: THREE.PerspectiveCamera | null;
   onComplete?: () => void;
 }
 
@@ -102,9 +103,6 @@ export class TransitionController {
   private approachFrameCount = 0;
   private recordedFirstCameraMove = false;
   private recordedFirstVisibleCameraMove = false;
-  private adaptiveTransitionScale = 1;
-  private slowApproachFrames = 0;
-  private fastApproachFrames = 0;
   private readonly opticalRuntime = new OpticalPhase4Runtime();
 
   private lockedPreviewId: PreviewId | null = null;
@@ -127,7 +125,6 @@ export class TransitionController {
   private pipeline: RenderPipeline | null = null;
   private claimedPipelineRef: RenderPipeline | null = null;
   private destinationTarget: THREE.WebGLRenderTarget | null = null;
-  private unsubscribeForeground: (() => void) | null = null;
 
   private drawingBufferWidth = 1;
   private drawingBufferHeight = 1;
@@ -140,6 +137,9 @@ export class TransitionController {
   private routeCommitFrame: number | null = null;
   private firstDestinationFrame: number | null = null;
   private lastCameraVelocity = 0;
+  private readonly homeRestOrientation = new THREE.Quaternion();
+  private readonly priorReversePosition = new THREE.Vector3();
+  private readonly priorReverseOrientation = new THREE.Quaternion();
   private lastMetrics: ProjectedApertureMetrics | null = null;
   private lastProjectionAlignment = 0;
   private lastColorBlend = 0;
@@ -172,7 +172,6 @@ export class TransitionController {
 
   setFullFramePrewarmHandler(handler: ((width: number, height: number) => void) | null) {
     this.fullFramePrewarmHandler = handler;
-    this.prewarmFullFrameIfSelected();
   }
 
   private prewarmFullFrameIfSelected() {
@@ -247,6 +246,14 @@ export class TransitionController {
       this.state === 'CROSSOVER' ||
       this.state === 'SETTLING'
     );
+  }
+
+  isReversing(): boolean {
+    return this.direction === 'reverse' && this.state === 'APPROACH';
+  }
+
+  getProgress(): number {
+    return this.progress;
   }
 
   isLockedForExplore(): boolean {
@@ -367,6 +374,8 @@ export class TransitionController {
       lastFrameDurationMs: this.lastFrameDurationMs,
       gpuFrameMs: this.webgl.getLastGpuFrameMs(),
       reducedMotion: this.webgl.reducedMotion,
+      qualityTier: this.webgl.quality.opticalQuality,
+      radialSamples: this.webgl.quality.radialSamples,
       pipeline,
     };
     this.phase4Hooks.forEach(hook => hook(params as Phase4CompositeHookParams));
@@ -411,6 +420,7 @@ export class TransitionController {
     }
 
     if (this.pipeline) {
+      this.pipeline.setQuality(this.webgl.quality);
       this.pipeline.resize(this.cssWidth, this.cssHeight, pixelRatio);
     }
 
@@ -437,13 +447,10 @@ export class TransitionController {
     if (!this.pipeline) {
       perfMark('mybi:pipeline-init-start');
       this.pipeline = this.studioWorld.acquirePipeline();
-      this.studioWorld.getCleanForegroundRoots().forEach(root => this.pipeline?.addCleanForeground(root));
-      this.unsubscribeForeground = this.studioWorld.onForegroundLoaded(root => {
-        this.pipeline?.addCleanForeground(root);
-      });
       perfMark('mybi:pipeline-init-end');
       perfMeasure('mybi:pipeline-init', 'mybi:pipeline-init-start', 'mybi:pipeline-init-end');
     }
+    this.pipeline.setQuality(this.webgl.quality);
     this.pipeline.resize(this.cssWidth, this.cssHeight, this.pixelRatio);
   }
 
@@ -453,8 +460,6 @@ export class TransitionController {
   }
 
   private disposeOwnedPipelineIfUnclaimed() {
-    this.unsubscribeForeground?.();
-    this.unsubscribeForeground = null;
     // RenderPipeline is persistently owned by StudioWorld so StrictMode remounts
     // and route switches never re-allocate or dispose pre-compiled targets.
     this.pipeline = null;
@@ -465,6 +470,7 @@ export class TransitionController {
 
     this.direction = 'forward';
     perfMark('mybi:prepare-start');
+    this.webgl.setTransitionActive(true);
     this.studioWorld.setWarmupPaused(true);
     const sessionToken = ++this.activeSessionToken;
     this.state = 'PREPARING';
@@ -538,8 +544,6 @@ export class TransitionController {
       this.approachFrameCount = 0;
       this.recordedFirstCameraMove = false;
       this.recordedFirstVisibleCameraMove = false;
-      this.slowApproachFrames = 0;
-      this.fastApproachFrames = 0;
       this.webgl.resetFrameClock();
 
       if (this.webgl.reducedMotion) {
@@ -570,7 +574,8 @@ export class TransitionController {
   }
 
   startReverseTransition(request: ReverseTransitionStartRequest): boolean {
-    if (this.disposed || this.isActive()) return false;
+    if (this.disposed || (this.isActive() && this.state !== 'SETTLING')) return false;
+    if (this.state === 'SETTLING') this.completeDestinationImmediate();
     if (this.webgl.reducedMotion) {
       this.cancelToIdle();
       request.onComplete?.();
@@ -579,6 +584,7 @@ export class TransitionController {
 
     this.direction = 'reverse';
     this.reverseReachedStart = false;
+    this.lastCameraVelocity = 0;
     this.onReverseComplete = request.onComplete ?? null;
     this.lockedPreviewId = request.previewId;
     this.lockedRoomId = request.roomId;
@@ -589,22 +595,21 @@ export class TransitionController {
     this.transitionElapsed = this.durationSeconds;
     this.scrubProgress = null;
     this.approachFrameCount = 0;
-    this.adaptiveTransitionScale = 1;
     this.opticalRuntime.resetBudgetTracker();
 
     this.syncDrawingBufferSize();
     this.ensureDestinationTargetAndPipeline();
     this.homeStartPose = captureCameraPose(request.homeCamera);
+    this.homeRestOrientation.copy(request.homeCamera.quaternion);
     this.homeCameraFov = request.homeCamera.fov;
     const aspect = this.cssWidth / Math.max(1, this.cssHeight);
     this.portalStartPose = { ...captureCameraPose(request.portalCamera), aspect };
-    this.destinationTargetPose = buildDestinationPose(
-      request.roomId,
-      aspect,
-      this.cssWidth < 768 || this.mobile,
-    ).pose;
+    this.destinationTargetPose = request.destinationCamera
+      ? { ...captureCameraPose(request.destinationCamera), aspect }
+      : buildDestinationPose(request.roomId, aspect, this.cssWidth < 768 || this.mobile).pose;
     interpolateCameraPose(this.portalStartPose, this.destinationTargetPose, 1, this.transitionCamera);
     this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+    this.webgl.setTransitionActive(true);
     this.studioWorld.setWarmupPaused(true);
     this.webgl.resetFrameClock();
     this.state = 'APPROACH';
@@ -630,7 +635,7 @@ export class TransitionController {
     this.lastFrameDurationMs = this.webgl.getLastFrameDurationMs();
     const frameIntervalMs = this.webgl.getLastFrameIntervalMs();
     const gpuFrameMs = this.webgl.getLastGpuFrameMs();
-    perfMark('mybi:transition-frame', {
+    if (import.meta.env.DEV) perfMark('mybi:transition-frame', {
       phase: this.state,
       frameIntervalMs: Number(frameIntervalMs.toFixed(2)),
       cpuFrameMs: Number(this.lastFrameDurationMs.toFixed(2)),
@@ -640,7 +645,13 @@ export class TransitionController {
     if (this.direction === 'reverse' && this.reverseReachedStart) {
       const complete = this.onReverseComplete;
       this.onReverseComplete = null;
-      perfMark('mybi:return-transition-complete');
+      const resources = this.webgl.getStats();
+      perfMark('mybi:return-transition-complete', {
+        geometries: resources.geometries,
+        textures: resources.textures,
+        renderTargets: resources.trackedRenderTargets,
+        renderTargetBytes: resources.estimatedRenderTargetBytes,
+      });
       perfMeasure('mybi:return-transition-duration', 'mybi:return-transition-start', 'mybi:return-transition-complete');
       this.cancelToIdle();
       complete?.();
@@ -749,6 +760,7 @@ export class TransitionController {
     }
 
     const u = this.progress;
+    const reversing = this.direction === 'reverse';
     const steven = this.opticalRuntime.getConfig().stevenReference;
     const lensAlignAlpha = smoothstep(0, 0.24, u);
     const irisOpenAlpha = smoothstep(0, 0.22, u);
@@ -759,7 +771,7 @@ export class TransitionController {
     // Keep the approved acceleration curve after the opening beat, but give the
     // first rendered frames a small, continuous forward toe that reads immediately.
     const earlyVisibleToe = u * 0.14 * (1 - smoothstep(0.1, 0.32, u));
-    const cameraPushAlpha = Math.max(acceleratedCameraPush, earlyVisibleToe);
+    const cameraPushAlpha = reversing ? acceleratedCameraPush : Math.max(acceleratedCameraPush, earlyVisibleToe);
     const camSyncAlpha = steven.enabled
       ? smoothstep(0, 0.86, u)
       : smoothstep(0.0, 0.72, u);
@@ -770,7 +782,11 @@ export class TransitionController {
     this.lastProjectionAlignment = projectionAlignment;
     this.lastColorBlend = colorBlend;
 
-    // Synchronize transition -> destination studio camera continuously.
+    // Synchronize the portal and studio camera through the same optical aperture.
+    if (reversing) {
+      this.priorReversePosition.copy(this.transitionCamera.position);
+      this.priorReverseOrientation.copy(this.transitionCamera.quaternion);
+    }
     if (this.portalStartPose && this.destinationTargetPose) {
       interpolateCameraPose(
         this.portalStartPose,
@@ -800,20 +816,29 @@ export class TransitionController {
       THREE.MathUtils.lerp(startPose.position[2], stopZ, cameraPushAlpha),
     );
     homeCamera.lookAt(aperture.center.x, aperture.center.y, aperture.center.z);
+    if (reversing) homeCamera.quaternion.slerp(this.homeRestOrientation, 1 - lensAlignAlpha);
     homeCamera.updateMatrixWorld(true);
     if (!this.paused && this.scrubProgress === null && delta > 0) {
-      this.lastCameraVelocity = Math.abs(homeCamera.position.z - prevZ) / (delta * Math.max(0.1, this.playbackSpeed));
+      const homeTravel = Math.abs(homeCamera.position.z - prevZ);
+      if (reversing) {
+        const studioTravel = this.priorReversePosition.distanceTo(this.transitionCamera.position)
+          + 4.5 * this.priorReverseOrientation.angleTo(this.transitionCamera.quaternion);
+        const frameSeconds = Math.max(delta, frameIntervalMs / 1000);
+        this.lastCameraVelocity = this.approachFrameCount > 0 ? Math.max(homeTravel, studioTravel) / frameSeconds : 0;
+      } else {
+        this.lastCameraVelocity = homeTravel / (delta * Math.max(0.1, this.playbackSpeed));
+      }
     } else if (this.paused || this.scrubProgress !== null) {
       this.lastCameraVelocity = 0;
     }
 
-    if (!this.recordedFirstCameraMove && Math.abs(homeCamera.position.z - startPose.position[2]) > 0.00001) {
+    if (!reversing && !this.recordedFirstCameraMove && Math.abs(homeCamera.position.z - startPose.position[2]) > 0.00001) {
       this.recordedFirstCameraMove = true;
       perfMark('mybi:first-camera-move');
       perfMeasure('mybi:click-to-first-move', 'mybi:explore-click', 'mybi:first-camera-move');
       perfMeasure('mybi:approach-to-first-move', 'mybi:approach-start', 'mybi:first-camera-move');
     }
-    if (!this.recordedFirstVisibleCameraMove && cameraPushAlpha >= 0.0025) {
+    if (!reversing && !this.recordedFirstVisibleCameraMove && cameraPushAlpha >= 0.0025) {
       this.recordedFirstVisibleCameraMove = true;
       perfMark('mybi:first-visible-camera-move', { cameraPushAlpha, progress: u });
       perfMeasure(
@@ -847,22 +872,9 @@ export class TransitionController {
     // Render single authoritative destination texture continuously throughout APPROACH
     // with constant destination reflection, bloom and vignette (zero brightness ramps).
     if (this.pipeline && this.destinationTarget && this.lockedRoomId) {
-      const updateReflection = this.scrubProgress !== null || this.approachFrameCount % 2 === 0;
+      const cadence = Math.max(2, this.webgl.quality.reflectionInterval);
+      const updateReflection = this.scrubProgress !== null || this.approachFrameCount % cadence === 0;
       this.approachFrameCount += 1;
-
-      // Keep the selected resolution through crossover; resizing targets here stalls the handover.
-      if (this.scrubProgress !== null) {
-        this.adaptiveTransitionScale = 1;
-      } else if (this.lastFrameDurationMs > 18.5) {
-        this.slowApproachFrames += 1;
-        this.fastApproachFrames = 0;
-        if (this.slowApproachFrames >= 3) this.adaptiveTransitionScale = 0.85;
-      } else if (this.lastFrameDurationMs > 0 && this.lastFrameDurationMs < 13.0) {
-        this.fastApproachFrames += 1;
-        this.slowApproachFrames = 0;
-        if (this.fastApproachFrames >= 6) this.adaptiveTransitionScale = 1;
-      }
-      this.pipeline.setTransitionScale(this.adaptiveTransitionScale);
 
       this.studioWorld.prepareRender('destination', this.lockedRoomId);
       this.pipeline.setEffectScales({ bloomScale: 1, vignetteScale: 1 });
@@ -873,7 +885,7 @@ export class TransitionController {
         this.destinationTarget,
         { updateReflection },
       );
-      if (this.studioWorld.getDiagnostics().destinationRenderCount === 0) {
+      if (this.direction === 'forward' && this.approachFrameCount === 1) {
         perfMark('mybi:first-dest-render');
         perfMeasure('mybi:prepare-to-first-dest-render', 'mybi:explore-click', 'mybi:first-dest-render');
       }
@@ -936,8 +948,6 @@ export class TransitionController {
 
     const claimedPipeline = this.pipeline ?? this.studioWorld.acquirePipeline();
     this.claimedPipelineRef = claimedPipeline;
-    this.unsubscribeForeground?.();
-    this.unsubscribeForeground = null;
     this.releaseTransientTargets();
 
     this.pipeline = null;
@@ -981,10 +991,10 @@ export class TransitionController {
     }
     if (this.progress >= 1 && !this.paused && this.scrubProgress === null) {
       this.state = 'DESTINATION';
+      this.webgl.setTransitionActive(false);
       this.studioWorld.setWarmupPaused(false);
       const completedPipeline = this.claimedPipelineRef ?? this.pipeline;
       this.opticalRuntime.clearPipeline(completedPipeline);
-      completedPipeline?.setTransitionScale(1);
       this.claimedPipelineRef = null;
       perfMark('mybi:transition-complete');
       perfMeasure('mybi:total-explore-to-complete', 'mybi:explore-click', 'mybi:transition-complete');
@@ -1005,10 +1015,10 @@ export class TransitionController {
     this.state = 'DESTINATION';
     this.paused = false;
     this.scrubProgress = null;
+    this.webgl.setTransitionActive(false);
     this.studioWorld.setWarmupPaused(false);
     const completedPipeline = this.claimedPipelineRef ?? this.pipeline;
     this.opticalRuntime.clearPipeline(completedPipeline);
-    completedPipeline?.setTransitionScale(1);
     this.claimedPipelineRef = null;
   }
 
@@ -1047,6 +1057,7 @@ export class TransitionController {
 
   cancelToIdle() {
     this.activeSessionToken += 1;
+    this.webgl.setTransitionActive(false);
     this.studioWorld.setWarmupPaused(false);
     this.opticalRuntime.clearPipeline(this.claimedPipelineRef ?? this.pipeline);
     this.claimedPipelineRef = null;
@@ -1108,7 +1119,7 @@ export class TransitionController {
       lastFrameIntervalMs: this.webgl.getLastFrameIntervalMs(),
       lastFrameDurationMs: this.lastFrameDurationMs,
       gpuFrameMs: this.webgl.getLastGpuFrameMs(),
-      adaptiveScale: this.adaptiveTransitionScale,
+      adaptiveScale: 1,
       lastPipelinePassCount: this.studioWorld.acquirePipeline().getLastRenderPassCount(),
       rendererInfo: {
         calls: this.studioWorld.acquirePipeline().getLastDrawStats().calls || this.webgl.renderer.info.render.calls,

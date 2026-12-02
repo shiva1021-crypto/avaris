@@ -18,13 +18,13 @@ export interface Phase4ExtendedHookParams extends Phase4CompositeHookParams {
   lastFrameDurationMs?: number;
   gpuFrameMs?: number | null;
   reducedMotion?: boolean;
+  qualityTier?: number;
+  radialSamples?: number;
 }
 
 export class OpticalPhase4Runtime {
   private config: OpticalTransitionConfig = cloneOpticalConfig(OPTICAL_PRESETS['steven-reference']);
-  private adaptiveQualityTier = 1; // 1 = high, 0.5 = medium, 0 = bypass
-  private overBudgetFrames = 0;
-  private underBudgetFrames = 0;
+  private adaptiveQualityTier = 1;
   private recordedFirstStevenEffect = false;
   private recordedPeakStevenEffect = false;
   private lastEnvelope: OpticalEnvelopeSnapshot = {
@@ -72,77 +72,33 @@ export class OpticalPhase4Runtime {
 
   resetBudgetTracker() {
     this.adaptiveQualityTier = 1;
-    this.overBudgetFrames = 0;
-    this.underBudgetFrames = 0;
     this.recordedFirstStevenEffect = false;
     this.recordedPeakStevenEffect = false;
   }
 
-  private resolveEffectiveQualityTier(
-    frameMs: number,
-    gpuMs: number | null,
-    reducedMotion: boolean,
-  ): number {
-    if (reducedMotion || this.config.quality === 'bypass') {
-      return 0;
-    }
-    if (this.config.quality === 'high') {
-      return 1;
-    }
-    if (this.config.quality === 'medium') {
-      return 0.5;
-    }
-
-    const measuredFrameMs = gpuMs !== null && gpuMs > 0 ? Math.max(frameMs, gpuMs) : frameMs;
-    if (measuredFrameMs > 34) {
-      this.overBudgetFrames += 1;
-      this.underBudgetFrames = 0;
-      if (this.overBudgetFrames >= 4) {
-        this.adaptiveQualityTier = 0;
-      } else if (this.overBudgetFrames >= 2 && this.adaptiveQualityTier > 0.5) {
-        this.adaptiveQualityTier = 0.5;
-      }
-    } else if (measuredFrameMs > 22) {
-      this.overBudgetFrames += 1;
-      this.underBudgetFrames = 0;
-      if (this.overBudgetFrames >= 3 && this.adaptiveQualityTier > 0.5) {
-        this.adaptiveQualityTier = 0.5;
-      }
-    } else if (measuredFrameMs > 0 && measuredFrameMs < 15.5) {
-      this.underBudgetFrames += 1;
-      this.overBudgetFrames = 0;
-      if (this.underBudgetFrames >= 6 && this.adaptiveQualityTier < 1) {
-        this.adaptiveQualityTier = Math.min(1, this.adaptiveQualityTier + 0.5);
-      }
-    }
-    if (
-      this.config.stevenReference.enabled &&
-      this.config.quality === 'auto' &&
-      this.adaptiveQualityTier === 0
-    ) {
-      this.adaptiveQualityTier = 0.5;
-    }
-    return this.adaptiveQualityTier;
+  private resolveEffectiveQualityTier(profileQuality: number, reducedMotion: boolean): number {
+    if (reducedMotion || this.config.quality === 'bypass') return 0;
+    if (this.config.quality === 'high') return 1;
+    if (this.config.quality === 'medium') return 0.5;
+    return profileQuality;
   }
 
   evaluate(params: Phase4ExtendedHookParams): OpticalShaderUniformState {
     const {
       progress,
+      direction,
       projectedLensCenter,
       cameraVelocity,
       phase = 'APPROACH',
       elapsedTime = 0,
-      lastFrameDurationMs = 0,
-      gpuFrameMs = null,
+      qualityTier: profileQuality = 1,
+      radialSamples = 12,
       reducedMotion = false,
       pipeline = null,
     } = params;
 
-    const qualityTier = this.resolveEffectiveQualityTier(
-      lastFrameDurationMs,
-      gpuFrameMs,
-      reducedMotion,
-    );
+    const qualityTier = this.resolveEffectiveQualityTier(profileQuality, reducedMotion);
+    this.adaptiveQualityTier = qualityTier;
 
     const master = Math.max(0, this.config.masterIntensity);
     const {
@@ -179,14 +135,16 @@ export class OpticalPhase4Runtime {
     const dispersionEnvelope = env(prismaticDispersion);
     const anamorphicEnvelope = env(anamorphicWarp);
     const steven = this.config.stevenReference;
+    const reverse = direction === 'reverse';
+    const radialProgress = reverse ? 1 - progress : progress;
     const radialBlurEnvelope =
       steven.enabled && master > 0.0001 && qualityTier > 0
         ? evaluateTemporalEnvelope(
-            progress,
+            radialProgress,
             0,
             steven.peakProgress,
             steven.decayProgress,
-            'easeInCubic',
+            reverse ? 'easeInOutCubic' : 'easeInCubic',
             'easeInOutCubic',
           )
         : 0;
@@ -214,7 +172,7 @@ export class OpticalPhase4Runtime {
       (cameraVelocity > 0.0001 ? normalizedMotionVelocity : 0);
     if (steven.enabled && radialBlurEffective > 0.0001 && !this.recordedFirstStevenEffect) {
       this.recordedFirstStevenEffect = true;
-      perfMark('mybi:first-optical-effect', {
+      perfMark(reverse ? 'mybi:first-reverse-optical-effect' : 'mybi:first-optical-effect', {
         presetId: this.config.presetId,
         scope,
         qualityTier,
@@ -223,17 +181,19 @@ export class OpticalPhase4Runtime {
         cameraVelocity,
         progress,
       });
-      perfMeasure('mybi:click-to-first-optical-effect', 'mybi:explore-click', 'mybi:first-optical-effect');
-      perfMeasure('mybi:approach-to-first-optical-effect', 'mybi:approach-start', 'mybi:first-optical-effect');
+      if (!reverse) {
+        perfMeasure('mybi:click-to-first-optical-effect', 'mybi:explore-click', 'mybi:first-optical-effect');
+        perfMeasure('mybi:approach-to-first-optical-effect', 'mybi:approach-start', 'mybi:first-optical-effect');
+      }
     }
     if (
       steven.enabled &&
       radialBlurEffective > 0.0001 &&
-      progress >= steven.peakProgress &&
+      radialProgress >= steven.peakProgress &&
       !this.recordedPeakStevenEffect
     ) {
       this.recordedPeakStevenEffect = true;
-      perfMark('mybi:peak-optical-effect', {
+      perfMark(reverse ? 'mybi:peak-reverse-optical-effect' : 'mybi:peak-optical-effect', {
         presetId: this.config.presetId,
         scope,
         qualityTier,
@@ -322,7 +282,7 @@ export class OpticalPhase4Runtime {
     this.lastUniformState.radialBlurRadius = steven.blurRadius;
     this.lastUniformState.radialBlurSamples = Math.min(
       steven.sampleCount,
-      qualityTier >= 0.75 ? 12 : 8,
+      this.config.quality === 'auto' ? radialSamples : qualityTier >= 0.75 ? 12 : 8,
     );
     this.lastUniformState.radialChromaticDispersion = steven.chromaticDispersion;
     this.lastUniformState.radialBarrelDistortion = steven.barrelDistortion;

@@ -22,8 +22,7 @@ async function writeCached(url: string, buffer: ArrayBuffer, contentType: string
     const headers = new Headers();
     if (contentType) headers.set('Content-Type', contentType);
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-    // Copy the buffer so the caller's copy stays available to GLTFLoader.
-    await cache.put(url, new Response(buffer.slice(0), { headers }));
+    await cache.put(url, new Response(buffer, { headers }));
   } catch {
     // Storage can be unavailable or full; the scene still works from memory.
   }
@@ -89,13 +88,8 @@ export function loadCachedBinary(
   })();
 
   pending.set(url, task);
-  task.catch(() => {
+  void task.finally(() => {
     if (pending.get(url) === task) pending.delete(url);
-  });
+  }).catch(() => {});
   return task;
-}
-
-/** Warm the cache early without blocking the caller. */
-export function preloadCachedBinary(url: string) {
-  void loadCachedBinary(url).catch(() => { /* The loader reports real failures. */ });
 }

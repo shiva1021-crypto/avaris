@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { DevicePerformanceProfile } from '../../performance/deviceProfile';
 import {
   bloomExtractFragmentShader,
   blurFragmentShader,
@@ -104,6 +105,9 @@ export class RenderPipeline {
   private readonly passCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly passQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
   private readonly cleanForeground: THREE.Object3D[] = [];
+  private readonly foregroundBounds = new WeakMap<THREE.Object3D, THREE.Sphere>();
+  private readonly viewFrustum = new THREE.Frustum();
+  private readonly viewProjection = new THREE.Matrix4();
   private readonly visibleForegroundScratch: THREE.Object3D[] = [];
   private readonly foregroundVisibilityScratch: boolean[] = [];
   private readonly reflectionVisibilityScratch: boolean[] = [];
@@ -181,7 +185,9 @@ export class RenderPipeline {
 
   private width = 1;
   private height = 1;
-  private transitionScale = 1;
+  private profile: DevicePerformanceProfile | undefined;
+  private qualityChanged = false;
+  private renderIndex = 0;
   private scaledWidth = 1;
   private scaledHeight = 1;
   private reflectionWidth = 1;
@@ -246,43 +252,57 @@ export class RenderPipeline {
     return { calls: this.lastDrawCalls, triangles: this.lastTriangles };
   }
 
-  async warmUp(
+  async compile(
     scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
     includeForeground = false,
-    warmTarget: THREE.WebGLRenderTarget | null = null,
   ): Promise<void> {
     if (includeForeground) {
       this.ensureForegroundMergeTargets();
     }
-    await Promise.all([
-      this.renderer.compileAsync(scene, camera),
-      this.renderer.compileAsync(this.passScene, this.passCamera),
-    ]);
-    // Execute one silent offscreen pipeline pass so framebuffers, bloom/reflection
-    // targets, textures, and D3D11 pipeline state objects are GPU-resident before Explore.
-    if (warmTarget && this.width > 1 && this.height > 1) {
-      this.render(scene, camera, 0, warmTarget, { updateReflection: true });
-      this.warmedOnce = true;
+    const previousTarget = this.renderer.getRenderTarget();
+    const previousMaterial = this.passQuad.material;
+    const previousShadows = this.renderer.shadowMap.enabled;
+    const tasks: Promise<unknown>[] = [];
+    try {
+      this.renderer.shadowMap.enabled = false;
+      this.renderer.setRenderTarget(this.sceneTarget);
+      tasks.push(this.renderer.compileAsync(scene, camera));
+      const passes = [this.blurMaterial, this.bloomMaterial, this.compositeMaterial];
+      if (includeForeground) passes.push(this.foregroundMergeMaterial);
+      for (const material of passes) {
+        this.passQuad.material = material;
+        tasks.push(this.renderer.compileAsync(this.passScene, this.passCamera));
+      }
+    } finally {
+      this.passQuad.material = previousMaterial;
+      this.renderer.shadowMap.enabled = previousShadows;
+      this.renderer.setRenderTarget(previousTarget);
     }
+    await Promise.all(tasks);
+  }
+
+  warmRender(scene: THREE.Scene, camera: THREE.PerspectiveCamera, target: THREE.WebGLRenderTarget) {
+    this.render(scene, camera, 0, target, { forceRefresh: true });
+    this.warmedOnce = true;
+    this.hasReflectionTexture = false;
   }
 
   hasWarmedOnce(): boolean {
     return this.warmedOnce;
   }
 
-  setTransitionScale(scale: number) {
-    const clamped = Math.max(0.75, Math.min(1, scale));
-    if (Math.abs(clamped - this.transitionScale) < 0.01) return;
-    this.transitionScale = clamped;
-    this.applyInternalTargetSizes();
+  setQuality(profile: DevicePerformanceProfile) {
+    this.qualityChanged ||= this.profile !== profile;
+    this.profile = profile;
   }
 
   private applyInternalTargetSizes() {
-    this.scaledWidth = Math.max(1, Math.round(this.width * this.transitionScale));
-    this.scaledHeight = Math.max(1, Math.round(this.height * this.transitionScale));
-    const reflectionScale = this.mobile ? 0.28 : 0.38;
-    const bloomScale = this.mobile ? 0.2 : 0.26;
+    this.hasReflectionTexture = false;
+    this.scaledWidth = this.width;
+    this.scaledHeight = this.height;
+    const reflectionScale = (this.mobile ? 0.28 : 0.38) * (this.profile?.reflectionScale ?? 1);
+    const bloomScale = (this.mobile ? 0.2 : 0.26) * (this.profile?.bloomScale ?? 1);
     this.reflectionWidth = Math.max(1, Math.round(this.scaledWidth * reflectionScale));
     this.reflectionHeight = Math.max(1, Math.round(this.scaledHeight * reflectionScale));
     this.bloomWidth = Math.max(1, Math.round(this.scaledWidth * bloomScale));
@@ -311,7 +331,20 @@ export class RenderPipeline {
   }
 
   addCleanForeground(object: THREE.Object3D) {
-    if (!this.cleanForeground.includes(object)) this.cleanForeground.push(object);
+    if (this.cleanForeground.includes(object)) return;
+    this.cleanForeground.push(object);
+    const bounds = new THREE.Box3().setFromObject(object);
+    if (!bounds.isEmpty()) {
+      const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+      sphere.radius += 0.9;
+      this.foregroundBounds.set(object, sphere);
+    }
+  }
+
+  removeCleanForeground(object: THREE.Object3D) {
+    const index = this.cleanForeground.indexOf(object);
+    if (index >= 0) this.cleanForeground.splice(index, 1);
+    this.foregroundBounds.delete(object);
   }
 
   getDimensions() {
@@ -341,7 +374,8 @@ export class RenderPipeline {
   resize(width: number, height: number, pixelRatio: number) {
     const nextWidth = Math.max(1, Math.round(width * pixelRatio));
     const nextHeight = Math.max(1, Math.round(height * pixelRatio));
-    if (this.width === nextWidth && this.height === nextHeight) return;
+    if (!this.qualityChanged && this.width === nextWidth && this.height === nextHeight) return;
+    this.qualityChanged = false;
 
     this.width = nextWidth;
     this.height = nextHeight;
@@ -405,7 +439,6 @@ export class RenderPipeline {
       .copy(this.reflectionBias)
       .multiply(this.mirrorCamera.projectionMatrix)
       .multiply(this.mirrorCamera.matrixWorldInverse);
-    this.reflectionMaterial.setReflectionMatrix(this.reflectionMatrix);
   }
 
   render(
@@ -413,7 +446,7 @@ export class RenderPipeline {
     camera: THREE.PerspectiveCamera,
     elapsed: number,
     outputTarget: THREE.WebGLRenderTarget | null = null,
-    options: { updateReflection?: boolean } = {},
+    options: { updateReflection?: boolean; forceRefresh?: boolean; moving?: boolean } = {},
   ) {
     const previousTarget = this.renderer.getRenderTarget();
     const previousAutoClear = this.renderer.autoClear;
@@ -421,7 +454,6 @@ export class RenderPipeline {
     const previousToneMapping = this.renderer.toneMapping;
     const previousExposure = this.renderer.toneMappingExposure;
     const previousShadowEnabled = this.renderer.shadowMap.enabled;
-    const previousShadowType = this.renderer.shadowMap.type;
     this.renderer.getClearColor(this.savedClearColor);
     const previousClearAlpha = this.renderer.getClearAlpha();
     this.renderer.getViewport(this.savedViewport);
@@ -436,8 +468,7 @@ export class RenderPipeline {
     try {
       this.renderer.setScissorTest(false);
       this.renderer.autoClear = true;
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.enabled = false;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1;
 
@@ -445,14 +476,22 @@ export class RenderPipeline {
       const visibleForeground = this.visibleForegroundScratch;
       foregroundVisibility.length = this.cleanForeground.length;
       visibleForeground.length = 0;
+      if (this.cleanForeground.length) {
+        this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        this.viewFrustum.setFromProjectionMatrix(this.viewProjection);
+      }
       for (let i = 0; i < this.cleanForeground.length; i += 1) {
         const object = this.cleanForeground[i];
         foregroundVisibility[i] = object.visible;
-        if (object.visible) visibleForeground.push(object);
+        const bounds = this.foregroundBounds.get(object);
+        if (object.visible && (!bounds || this.viewFrustum.intersectsSphere(bounds))) visibleForeground.push(object);
         object.visible = false;
       }
 
-      const shouldUpdateReflection = !this.hasReflectionTexture || options.updateReflection !== false;
+      const frame = this.renderIndex++;
+      const refresh = options.forceRefresh || options.moving;
+      const shouldUpdateReflection = !this.hasReflectionTexture || refresh ||
+        (options.updateReflection ?? frame % (this.profile?.reflectionInterval ?? 1) === 0);
       if (shouldUpdateReflection) {
         this.updateMirrorCamera(camera);
         const visibility = this.reflectionVisibilityScratch;
@@ -473,33 +512,36 @@ export class RenderPipeline {
           this.reflectionBlurB,
           this.reflectionWidth,
           this.reflectionHeight,
-          this.mobile ? 1.8 : 2.2,
+          (this.mobile ? 1.8 : 2.2) * (this.profile?.reflectionScale ?? 1),
         );
         passCount += 2;
-        this.reflectionMaterial.setReflection(this.reflectionBlurB.texture);
         this.hasReflectionTexture = true;
         for (let i = 0; i < this.reflectionExclusions.length; i += 1) {
           this.reflectionExclusions[i].visible = visibility[i];
         }
       }
 
+      this.reflectionMaterial.setReflection(this.reflectionBlurB.texture);
+      this.reflectionMaterial.setReflectionMatrix(this.reflectionMatrix);
       this.renderer.setRenderTarget(this.sceneTarget);
       this.renderer.clear();
       this.renderer.render(scene, camera);
       passCount += 1;
 
-      this.bloomMaterial.uniforms.uInput.value = this.sceneTarget.texture;
-      this.renderPass(this.bloomMaterial, this.bloomRaw);
-      passCount += 1;
-      this.blur(
-        this.bloomRaw.texture,
-        this.bloomBlurA,
-        this.bloomBlurB,
-        this.bloomWidth,
-        this.bloomHeight,
-        this.mobile ? 2.6 : 3.8,
-      );
-      passCount += 2;
+      if (this.compositeMaterial.uniforms.uBloomStrength.value > 0) {
+        this.bloomMaterial.uniforms.uInput.value = this.sceneTarget.texture;
+        this.renderPass(this.bloomMaterial, this.bloomRaw);
+        passCount += 1;
+        this.blur(
+          this.bloomRaw.texture,
+          this.bloomBlurA,
+          this.bloomBlurB,
+          this.bloomWidth,
+          this.bloomHeight,
+          (this.mobile ? 2.6 : 3.8) * (this.profile?.bloomScale ?? 1),
+        );
+        passCount += 2;
+      }
 
       for (let i = 0; i < this.cleanForeground.length; i += 1) {
         this.cleanForeground[i].visible = foregroundVisibility[i];
@@ -590,7 +632,6 @@ export class RenderPipeline {
     } finally {
       this.renderer.info.autoReset = prevAutoReset;
       this.renderer.shadowMap.enabled = previousShadowEnabled;
-      this.renderer.shadowMap.type = previousShadowType;
       this.renderer.toneMapping = previousToneMapping;
       this.renderer.toneMappingExposure = previousExposure;
       this.renderer.autoClear = previousAutoClear;

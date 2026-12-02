@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { DevicePerformanceProfile } from '../performance/deviceProfile';
 
 export type StudioWebGLSceneId = 'home' | 'studio';
 
@@ -7,6 +8,7 @@ export interface StudioWebGLSceneRegistration {
   hostElement: HTMLElement;
   canvasClassName: string;
   dprCap(narrow: boolean): number;
+  canAdaptQuality?(): boolean;
   resize(width: number, height: number, pixelRatio: number): void;
   update(delta: number, elapsed: number, reducedMotion: boolean): void;
   render(renderer: THREE.WebGLRenderer, elapsed: number): void;
@@ -24,6 +26,9 @@ export interface StudioWebGLContextStats {
   activeSceneId: StudioWebGLSceneId | null;
   registeredScenes: StudioWebGLSceneId[];
   trackedRenderTargets: number;
+  geometries: number;
+  textures: number;
+  estimatedRenderTargetBytes: number;
 }
 
 export interface StudioWebGLController {
@@ -32,6 +37,9 @@ export interface StudioWebGLController {
   readonly reducedMotion: boolean;
   readonly elapsed: number;
   readonly frameIndex: number;
+  readonly quality: DevicePerformanceProfile;
+  readonly conserveData: boolean;
+  setTransitionActive(active: boolean): void;
   registerScene(scene: StudioWebGLSceneRegistration): () => void;
   activateScene(id: StudioWebGLSceneId | null): void;
   beginHandover(targetId: StudioWebGLSceneId): void;
@@ -42,7 +50,8 @@ export interface StudioWebGLController {
   getCssDimensions(): { width: number; height: number; pixelRatio: number };
   renderImmediate(id?: StudioWebGLSceneId): void;
   requestResize(id?: StudioWebGLSceneId): void;
-  getSharedRoomEnvironment(): THREE.WebGLRenderTarget;
+  prepareSharedRoomEnvironment(): Promise<void> | undefined;
+  getSharedRoomEnvironment(): THREE.Texture;
   trackRenderTarget(target: THREE.WebGLRenderTarget): () => void;
   registerCleanup(cleanup: () => void): () => void;
   registerContextRestore(listener: (renderer: THREE.WebGLRenderer) => void): () => void;
