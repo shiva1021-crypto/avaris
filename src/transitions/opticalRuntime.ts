@@ -21,11 +21,12 @@ export interface Phase4ExtendedHookParams extends Phase4CompositeHookParams {
 }
 
 export class OpticalPhase4Runtime {
-  private config: OpticalTransitionConfig = cloneOpticalConfig(OPTICAL_PRESETS['clean-baseline']);
+  private config: OpticalTransitionConfig = cloneOpticalConfig(OPTICAL_PRESETS['steven-reference']);
   private adaptiveQualityTier = 1; // 1 = high, 0.5 = medium, 0 = bypass
   private overBudgetFrames = 0;
   private underBudgetFrames = 0;
   private recordedFirstStevenEffect = false;
+  private recordedPeakStevenEffect = false;
   private lastEnvelope: OpticalEnvelopeSnapshot = {
     scope: 'destination-only',
     glassEnvelope: 0,
@@ -74,6 +75,7 @@ export class OpticalPhase4Runtime {
     this.overBudgetFrames = 0;
     this.underBudgetFrames = 0;
     this.recordedFirstStevenEffect = false;
+    this.recordedPeakStevenEffect = false;
   }
 
   private resolveEffectiveQualityTier(
@@ -212,9 +214,34 @@ export class OpticalPhase4Runtime {
       (cameraVelocity > 0.0001 ? normalizedMotionVelocity : 0);
     if (steven.enabled && radialBlurEffective > 0.0001 && !this.recordedFirstStevenEffect) {
       this.recordedFirstStevenEffect = true;
-      perfMark('mybi:first-optical-effect');
+      perfMark('mybi:first-optical-effect', {
+        presetId: this.config.presetId,
+        scope,
+        qualityTier,
+        radialBlurEffective,
+        radialBlurEnvelope,
+        cameraVelocity,
+        progress,
+      });
       perfMeasure('mybi:click-to-first-optical-effect', 'mybi:explore-click', 'mybi:first-optical-effect');
       perfMeasure('mybi:approach-to-first-optical-effect', 'mybi:approach-start', 'mybi:first-optical-effect');
+    }
+    if (
+      steven.enabled &&
+      radialBlurEffective > 0.0001 &&
+      progress >= steven.peakProgress &&
+      !this.recordedPeakStevenEffect
+    ) {
+      this.recordedPeakStevenEffect = true;
+      perfMark('mybi:peak-optical-effect', {
+        presetId: this.config.presetId,
+        scope,
+        qualityTier,
+        radialBlurEffective,
+        radialBlurEnvelope,
+        cameraVelocity,
+        progress,
+      });
     }
 
     const active =

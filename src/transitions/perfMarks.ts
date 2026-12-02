@@ -1,7 +1,8 @@
-export function perfMark(name: string): void {
+export function perfMark(name: string, detail?: Record<string, boolean | number | string>): void {
   if (typeof performance === 'undefined' || typeof performance.mark !== 'function') return;
   try {
-    performance.mark(name);
+    if (detail) performance.mark(name, { detail });
+    else performance.mark(name);
   } catch {
     // Ignore performance API restrictions.
   }

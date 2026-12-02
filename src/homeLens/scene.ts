@@ -297,9 +297,7 @@ export async function mountHomeLensScene(
 
   const studioWorld = acquireStudioWorld(webgl, mobile);
   const transitionController = acquireTransitionController(webgl, studioWorld, mobile);
-  if (new URLSearchParams(window.location.search).get('transitionPreview') === 'steven') {
-    transitionController.applyOpticalPreset('steven-reference');
-  }
+  transitionController.applyOpticalPreset('steven-reference');
   let livePortal: LiveStudioPortal | undefined;
   let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
   let latestFrameOut: TransitionFrameOutput | null = null;
@@ -313,6 +311,7 @@ export async function mountHomeLensScene(
   let fullFrameMaterial: THREE.ShaderMaterial | null = null;
   let fullFrameTargetWarm = false;
   let fullFrameProgramWarm = false;
+  let fullFrameCompositeRecorded = false;
   const unregisterFullFrameContextRestore = webgl.registerContextRestore(() => {
     fullFrameTargetWarm = false;
     fullFrameProgramWarm = false;
@@ -798,6 +797,17 @@ export async function mountHomeLensScene(
 
         activeRenderer.toneMapping = prevToneMapping;
         activeRenderer.toneMappingExposure = prevExposure;
+        if (!fullFrameCompositeRecorded) {
+          fullFrameCompositeRecorded = true;
+          perfMark('mybi:first-full-frame-composite', {
+            presetId: transitionController.getOpticalConfig().presetId,
+            scope: opticalState.scope,
+            qualityTier: opticalState.qualityTier,
+            radialBlurEffective: opticalState.radialBlurEffective,
+            width: targetW,
+            height: targetH,
+          });
+        }
         return;
       }
     }

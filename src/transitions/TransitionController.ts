@@ -311,7 +311,7 @@ export class TransitionController {
   }
 
   resetOpticalBaseline() {
-    this.applyOpticalPreset('clean-baseline');
+    this.applyOpticalPreset('steven-reference');
   }
 
   private renderLabImmediateIfActive() {
