@@ -75,6 +75,7 @@ export interface TransitionDiagnosticsSnapshot {
   globeUuid: string | null;
   canvasElement: HTMLCanvasElement;
   rendererCreationCount: number;
+  lastFrameIntervalMs: number;
   lastFrameDurationMs: number;
   gpuFrameMs: number | null;
   adaptiveScale: number;

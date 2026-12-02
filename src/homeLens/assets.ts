@@ -1,5 +1,6 @@
 import { loadCachedBinary, preloadCachedBinary } from '../digitalScene/assetCache';
 import { digitalSceneConfig } from '../digitalScene/config';
+import { getDevicePerformanceProfile, scheduleIdleWork } from '../performance/deviceProfile';
 
 export const HOME_LENS_MODEL_URL = '/assets/models/MYBI_Cinema_Lens_Solid_Black_Optimized.glb';
 
@@ -29,8 +30,6 @@ const STAGE1_STUDIO_URLS: ReadonlyArray<{ url: string; estimatedBytes: number }>
 
 // Stage 2 background warm-up (all destination assets warmed incrementally after homepage renders).
 const STAGE2_BACKGROUND_URLS: ReadonlyArray<string> = [
-  digitalSceneConfig.globe.mask,
-  digitalSceneConfig.character.url,
   digitalSceneConfig.brandFilms.headphonesUrl,
   digitalSceneConfig.brandFilms.screens.left,
   digitalSceneConfig.brandFilms.screens.upperRight,
@@ -214,10 +213,23 @@ async function fetchBinaryWithProgress(
 export function warmBackgroundStudioAssets() {
   if (backgroundWarmStarted) return;
   backgroundWarmStarted = true;
-  // Stagger secondary asset warm-up gently so background fetches do not compete with initial lens frames.
-  STAGE2_BACKGROUND_URLS.forEach((url, index) => {
-    window.setTimeout(() => preloadCachedBinary(url), 60 + index * 90);
-  });
+  const profile = getDevicePerformanceProfile();
+  if (!profile.eagerOptionalRooms) return;
+
+  // Optional rooms are warmed one at a time only after the homepage has settled.
+  // This prevents GLB downloads and decoding from competing with the first visible frames.
+  scheduleIdleWork(() => {
+    void (async () => {
+      for (const url of STAGE2_BACKGROUND_URLS) {
+        try {
+          await preloadCachedBinary(url);
+        } catch {
+          // Optional room assets retry naturally when that room is opened.
+        }
+        await new Promise<void>(resolve => window.setTimeout(resolve, 220));
+      }
+    })();
+  }, profile.backgroundWarmDelayMs);
 }
 
 export function preloadHomeLensAssets(): Promise<PreloadedHomeLensAssets> {

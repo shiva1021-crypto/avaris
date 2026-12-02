@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type MouseEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type MouseEvent, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import gsap from 'gsap';
 import StudioIntro, { shouldPlayIntro } from './StudioIntro';
@@ -8,6 +8,7 @@ import { preloadHomeLensAssets } from './homeLens/assets';
 import { pages } from './pages';
 import type { StudioRoomId } from './digitalScene/config';
 import { StudioWebGLProvider, useStudioWebGL } from './webgl/StudioWebGLProvider';
+import { getDevicePerformanceProfile, scheduleIdleWork } from './performance/deviceProfile';
 
 type DigitalMarketingPageProps = {
   initialRoom?: StudioRoomId;
@@ -67,11 +68,17 @@ function StudioApp({
   navigate,
   spaNavigated = false,
   onPrepareRouteTransition,
+  active = true,
+  returnFromRoom = null,
+  onReturnComplete,
 }: {
   pathname: string;
   navigate: Navigate;
   spaNavigated?: boolean;
   onPrepareRouteTransition?: (path: string) => Promise<void>;
+  active?: boolean;
+  returnFromRoom?: StudioRoomId | null;
+  onReturnComplete?: () => void;
 }) {
   const currentPage = pages.find(page => page.path === pathname);
   const isServicesPage = Boolean(currentPage);
@@ -109,10 +116,13 @@ function StudioApp({
   }, [isServicesPage]);
 
   useEffect(() => {
-    if (!isServicesPage && loaded) {
-      void preloadDestinationStudio();
-    }
-  }, [isServicesPage, loaded]);
+    if (isServicesPage || !loaded || playingIntro) return;
+    const profile = getDevicePerformanceProfile();
+    return scheduleIdleWork(
+      () => { void preloadDestinationStudio(); },
+      Math.min(1600, profile.backgroundWarmDelayMs),
+    );
+  }, [isServicesPage, loaded, playingIntro]);
 
   useEffect(() => {
     const mobileLayout = matchMedia('(max-width: 767px), (pointer: coarse)');
@@ -140,7 +150,14 @@ function StudioApp({
     return () => context.revert();
   }, [mobile, playingIntro, reducedMotion]);
 
-  return <><main inert={playingIntro} ref={shell} id={isServicesPage ? 'services' : 'home'} className={isServicesPage ? 'services-page' : `homepage ${loaded ? 'is-ready' : ''} ${mobile ? 'is-static-mobile' : ''}`}>
+  return <><main
+    inert={playingIntro || !active}
+    aria-hidden={!active}
+    style={active ? undefined : { visibility: 'hidden', pointerEvents: 'none' }}
+    ref={shell}
+    id={isServicesPage ? 'services' : 'home'}
+    className={isServicesPage ? 'services-page' : `homepage ${loaded ? 'is-ready' : ''} ${mobile ? 'is-static-mobile' : ''}`}
+  >
     {isServicesPage && <div className="services-ambience" aria-hidden="true"><div className="studio-background" /><StudioAtmosphere reducedMotion={reducedMotion || mobile} fullBackdrop /></div>}
     <header className="site-header">
       <a className="brand" href="/" aria-label="MYBI Digital home" onClick={event => handleInternalLink(event, '/', navigate)}><img className="brand-mark" src="/mybi-titanium.png" alt="" /></a>
@@ -162,6 +179,9 @@ function StudioApp({
         onTransitionStart={startLensTransition}
         deferReveal={deferLensReveal}
         revealed={!playingIntro || introRevealing}
+        active={active}
+        returnFromRoom={returnFromRoom}
+        onReturnComplete={onReturnComplete}
       />
       {failed && <div className="loading-label" role="status">The studio could not load.<button onClick={() => location.reload()}>Try again</button></div>}
     </>}
@@ -180,6 +200,8 @@ function AppRouter() {
   const { ensureHost } = useStudioWebGL();
   const [pathname, setPathname] = useState(() => normalizePath(window.location.pathname));
   const [spaNavigated, setSpaNavigated] = useState(false);
+  const [homeMounted, setHomeMounted] = useState(() => !STUDIO_ROUTES[normalizePath(window.location.pathname)]);
+  const [returnFromRoom, setReturnFromRoom] = useState<StudioRoomId | null>(null);
   const [transitionLabActive] = useState(() => (
     import.meta.env.DEV &&
     new URLSearchParams(window.location.search).get('transitionLab') === '1'
@@ -210,6 +232,11 @@ function AppRouter() {
     const searchQuery = searchParams.toString();
     const search = searchQuery ? `?${searchQuery}` : '';
     if (nextPath === normalizePath(window.location.pathname) && search === window.location.search && url.hash === window.location.hash) return;
+    const currentRoom = STUDIO_ROUTES[normalizePath(window.location.pathname)];
+    if (nextPath === '/' && currentRoom && homeMounted) {
+      setReturnFromRoom(currentRoom);
+    }
+    if (nextPath === '/') setHomeMounted(true);
     window.history.pushState({}, '', `${url.pathname}${search}${url.hash}`);
     if (STUDIO_ROUTES[nextPath] && CachedDigitalMarketingPage) {
       // Synchronous flush commits destination UI on the exact handover frame (zero 1-frame DOM lag).
@@ -222,7 +249,7 @@ function AppRouter() {
       setPathname(nextPath);
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, []);
+  }, [homeMounted, transitionLabActive]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -242,23 +269,20 @@ function AppRouter() {
       </Suspense>
     ) : null;
 
+  let studioPage: ReactNode = null;
   if (initialStudioRoom) {
     if (CachedDigitalMarketingPage) {
       const SyncDigitalMarketingPage = CachedDigitalMarketingPage;
-      return (
-        <>
+      studioPage = (
           <SyncDigitalMarketingPage
             key="studio-room"
             initialRoom={initialStudioRoom}
             navigate={navigate}
             suppressArrivalVeil={spaNavigated}
           />
-          {labOverlay}
-        </>
       );
-    }
-    return (
-      <>
+    } else {
+      studioPage = (
         <Suspense fallback={spaNavigated ? null : <div className="lens-blackout lens-arrival" aria-hidden="true" />}>
           <DigitalMarketingPage
             key="studio-room"
@@ -267,19 +291,33 @@ function AppRouter() {
             suppressArrivalVeil={spaNavigated}
           />
         </Suspense>
-        {labOverlay}
-      </>
-    );
+      );
+    }
   }
 
   return (
     <>
-      <StudioApp
-        pathname={pathname}
-        navigate={navigate}
-        spaNavigated={spaNavigated}
-        onPrepareRouteTransition={prepareRouteTransition}
-      />
+      {homeMounted && (pathname === '/' || Boolean(initialStudioRoom)) && (
+        <StudioApp
+          key="persistent-home"
+          pathname="/"
+          navigate={navigate}
+          spaNavigated={spaNavigated}
+          onPrepareRouteTransition={prepareRouteTransition}
+          active={!initialStudioRoom}
+          returnFromRoom={returnFromRoom}
+          onReturnComplete={() => setReturnFromRoom(null)}
+        />
+      )}
+      {!initialStudioRoom && pathname !== '/' && (
+        <StudioApp
+          pathname={pathname}
+          navigate={navigate}
+          spaNavigated={spaNavigated}
+          onPrepareRouteTransition={prepareRouteTransition}
+        />
+      )}
+      {studioPage}
       {labOverlay}
     </>
   );

@@ -28,6 +28,7 @@ import {
 import type { LensApertureRefs } from '../transitions/LensPortalTransition';
 import { acquireTransitionController, type TransitionFrameOutput } from '../transitions/TransitionController';
 import { perfMark, perfMeasure } from '../transitions/perfMarks';
+import { getDevicePerformanceProfile, scheduleIdleWork } from '../performance/deviceProfile';
 
 const BASE_EXPOSURE = 1.18;
 
@@ -98,6 +99,7 @@ export interface HomeLensMountOptions {
   onTransitionResourcesReady?: () => void;
   onCameraMovementStart?: () => void;
   onTransitionFailed?: () => void;
+  onReturnComplete?: () => void;
 }
 
 export async function mountHomeLensScene(
@@ -109,6 +111,7 @@ export async function mountHomeLensScene(
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(max-width: 767px), (pointer: coarse)').matches;
+  const performanceProfile = getDevicePerformanceProfile();
   const finePointer = matchMedia('(pointer: fine)').matches;
   let prefersReducedMotion = webgl.reducedMotion;
   const shouldReveal = !(options.deferReveal && !prefersReducedMotion);
@@ -300,6 +303,7 @@ export async function mountHomeLensScene(
   transitionController.applyOpticalPreset('steven-reference');
   let livePortal: LiveStudioPortal | undefined;
   let livePortalPromise: Promise<LiveStudioPortal | undefined> | null = null;
+  let backgroundWorkStarted = false;
   let latestFrameOut: TransitionFrameOutput | null = null;
 
   // Lazy Full-Frame compositor resources (allocated ONLY if scope === 'full-frame' is enabled).
@@ -312,6 +316,7 @@ export async function mountHomeLensScene(
   let fullFrameTargetWarm = false;
   let fullFrameProgramWarm = false;
   let fullFrameCompositeRecorded = false;
+  let firstVisibleCameraFrameRecorded = false;
   const unregisterFullFrameContextRestore = webgl.registerContextRestore(() => {
     fullFrameTargetWarm = false;
     fullFrameProgramWarm = false;
@@ -510,6 +515,35 @@ export async function mountHomeLensScene(
         options.onTransitionFailed?.();
       },
     });
+  }
+
+  function activate() {
+    if (disposed) return;
+    webgl.activateScene('home');
+    webgl.renderImmediate('home');
+  }
+
+  function returnFromStudio(roomId: import('../digitalScene/config').StudioRoomId) {
+    if (disposed || !livePortal) return false;
+    const previewId = (Object.entries(PREVIEW_TO_ROOM) as Array<[PreviewId, import('../digitalScene/config').StudioRoomId]>)
+      .find(([, room]) => room === roomId)?.[0] ?? 'business-marketing';
+    currentCyclePage = previewId;
+    lockedPreviewId = previewId;
+    transitionStartOpenTime = openDuration * 0.96;
+    transitionStartPosY = baseLensY;
+    transitionStartRotX = 0;
+    transitionStartRotY = 0;
+    transitionStartRotZ = 0;
+    firstVisibleCameraFrameRecorded = false;
+    const started = transitionController.startReverseTransition({
+      previewId,
+      roomId,
+      portalCamera: livePortal.camera,
+      homeCamera: camera,
+      onComplete: options.onReturnComplete,
+    });
+    if (started) activate();
+    return started;
   }
 
   function updateScene(delta: number, globalElapsed: number, reducedMotion: boolean) {
@@ -794,6 +828,18 @@ export async function mountHomeLensScene(
         activeRenderer.toneMappingExposure = 1;
         activeRenderer.clear(true, true, false);
         activeRenderer.render(fullFramePassScene, fullFramePassCamera);
+        if (!firstVisibleCameraFrameRecorded && latestFrameOut.cameraPushAlpha >= 0.0025) {
+          firstVisibleCameraFrameRecorded = true;
+          perfMark('mybi:first-visible-camera-frame', {
+            cameraPushAlpha: latestFrameOut.cameraPushAlpha,
+            progress: latestFrameOut.progress,
+          });
+          perfMeasure(
+            'mybi:click-to-first-visible-frame',
+            'mybi:explore-click',
+            'mybi:first-visible-camera-frame',
+          );
+        }
 
         activeRenderer.toneMapping = prevToneMapping;
         activeRenderer.toneMappingExposure = prevExposure;
@@ -819,6 +865,23 @@ export async function mountHomeLensScene(
     activeRenderer.autoClear = true;
     activeRenderer.shadowMap.enabled = false;
     activeRenderer.render(scene, camera);
+    if (
+      phase === 'APPROACH' &&
+      latestFrameOut &&
+      !firstVisibleCameraFrameRecorded &&
+      latestFrameOut.cameraPushAlpha >= 0.0025
+    ) {
+      firstVisibleCameraFrameRecorded = true;
+      perfMark('mybi:first-visible-camera-frame', {
+        cameraPushAlpha: latestFrameOut.cameraPushAlpha,
+        progress: latestFrameOut.progress,
+      });
+      perfMeasure(
+        'mybi:click-to-first-visible-frame',
+        'mybi:explore-click',
+        'mybi:first-visible-camera-frame',
+      );
+    }
     if (!firstLensRendered) {
       firstLensRendered = true;
       perfMark('mybi:first-lens-render');
@@ -826,7 +889,9 @@ export async function mountHomeLensScene(
   }
 
   function reveal() {
-    if (disposed || revealActive) return;
+    if (disposed) return;
+    startBackgroundWork();
+    if (revealActive) return;
     revealActive = true;
     if (prefersReducedMotion) {
       revealProgress = 1;
@@ -957,7 +1022,7 @@ export async function mountHomeLensScene(
     id: 'home',
     hostElement: host,
     canvasClassName: 'home-lens-canvas',
-    dprCap: () => 1.5,
+    dprCap: () => performanceProfile.dprCap,
     resize: resizeScene,
     update: updateScene,
     render: renderScene,
@@ -979,48 +1044,61 @@ export async function mountHomeLensScene(
     },
   });
   webgl.activateScene('home');
-  warmBackgroundStudioAssets();
   reportHomeLensStage('ready', 1);
 
-  // Boot live 3D studio portal cleanly; iris stays shut until first live StudioWorld frame renders.
-  livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
-    .then(async portal => {
-      if (disposed || signal.aborted) {
-        portal.dispose();
+  function startBackgroundWork() {
+    if (disposed || backgroundWorkStarted) return;
+    backgroundWorkStarted = true;
+    // Begin the portal when the intro reveals the homepage, not while the first
+    // visible lens frame is parsing and compiling.
+    livePortalPromise = createLiveStudioPortal(webgl, studioWorld, mobile, signal)
+      .then(async portal => {
+        if (disposed || signal.aborted) {
+          portal.dispose();
+          return undefined;
+        }
+        livePortal = portal;
+        livePortal.setRoom(currentCyclePage);
+        livePortal.renderPortal(0, webgl.elapsed, true);
+        try {
+          await transitionController.prewarmTransitionResources(PREVIEW_TO_ROOM[currentCyclePage]);
+        } catch (error) {
+          console.error('The homepage transition could not prewarm destination resources.', error);
+        }
+        if (!disposed) options.onTransitionResourcesReady?.();
+        if (!firstPortalRendered) {
+          firstPortalRendered = true;
+          perfMark('mybi:first-portal-render');
+        }
+        if (prefersReducedMotion && livePortal.hasRoomReady('business-marketing')) {
+          openAction.paused = true;
+          openAction.time = openDuration * 0.88;
+          mixer.update(0);
+          previewMaterial.uniforms.previewMap.value = livePortal.texture;
+          previewMaterial.uniforms.uNeedsEncode.value = 0;
+          previewMaterial.uniforms.previewOpacity.value = 1;
+          previewDisc.visible = true;
+          webgl.renderImmediate('home');
+        }
+        warmBackgroundStudioAssets();
+        if (performanceProfile.eagerOptionalRooms) {
+          scheduleIdleWork(
+            () => studioWorld.scheduleWarmup(),
+            performanceProfile.backgroundWarmDelayMs,
+          );
+        }
+        return portal;
+      })
+      .catch(error => {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          console.warn('Live water-drop portal unavailable; keeping iris closed.', error);
+        }
+        if (!disposed) options.onTransitionResourcesReady?.();
         return undefined;
-      }
-      livePortal = portal;
-      livePortal.setRoom(currentCyclePage);
-      livePortal.renderPortal(0, webgl.elapsed, true);
-      try {
-        await transitionController.prewarmTransitionResources(PREVIEW_TO_ROOM[currentCyclePage]);
-      } catch (error) {
-        console.error('The homepage transition could not prewarm destination resources.', error);
-      }
-      if (!disposed) options.onTransitionResourcesReady?.();
-      if (!firstPortalRendered) {
-        firstPortalRendered = true;
-        perfMark('mybi:first-portal-render');
-      }
-      if (prefersReducedMotion && livePortal.hasRoomReady('business-marketing')) {
-        openAction.paused = true;
-        openAction.time = openDuration * 0.88;
-        mixer.update(0);
-        previewMaterial.uniforms.previewMap.value = livePortal.texture;
-        previewMaterial.uniforms.uNeedsEncode.value = 0;
-        previewMaterial.uniforms.previewOpacity.value = 1;
-        previewDisc.visible = true;
-        webgl.renderImmediate('home');
-      }
-      return portal;
-    })
-    .catch(error => {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        console.warn('Live water-drop portal unavailable; keeping iris closed.', error);
-      }
-      if (!disposed) options.onTransitionResourcesReady?.();
-      return undefined;
-    });
+      });
+  }
+
+  if (shouldReveal) startBackgroundWork();
 
   function startLabTransition(path?: string, startPaused = false) {
     if (disposed) return;
@@ -1042,5 +1120,7 @@ export async function mountHomeLensScene(
     dispose,
     reveal,
     explore,
+    activate,
+    returnFromStudio,
   };
 }

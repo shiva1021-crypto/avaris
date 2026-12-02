@@ -6,6 +6,7 @@ import { applyDestinationStudioCamera } from './studioWorld/StudioWorldCamera';
 import { acquireStudioWorld } from './studioWorld/StudioWorldManager';
 import { getExistingTransitionController } from './transitions/TransitionController';
 import type { StudioWebGLController } from './webgl/types';
+import { getDevicePerformanceProfile, scheduleIdleWork } from './performance/deviceProfile';
 
 export interface DigitalSceneController {
   setRoom(room: StudioRoomId, immediate?: boolean): void;
@@ -24,6 +25,7 @@ export async function mountDigitalScene(
   if (signal.aborted) throw abortError();
 
   const mobile = matchMedia('(pointer: coarse), (max-width: 767px)').matches;
+  const performanceProfile = getDevicePerformanceProfile();
   const finePointer = matchMedia('(pointer: fine)').matches;
   let reducedMotion = webgl.reducedMotion;
 
@@ -46,6 +48,7 @@ export async function mountDigitalScene(
   let unsubscribeForeground: (() => void) | undefined;
   let cameraTween: gsap.core.Tween | undefined;
   let disposed = false;
+  let cancelOptionalWarmup: (() => void) | undefined;
   let narrow = mobile;
 
   const initialCamera = digitalSceneConfig.rooms[initialRoom];
@@ -100,7 +103,7 @@ export async function mountDigitalScene(
     activeRenderer.toneMapping = THREE.ACESFilmicToneMapping;
     activeRenderer.toneMappingExposure = 1.9;
     activeRenderer.autoClear = true;
-    activeRenderer.shadowMap.enabled = true;
+    activeRenderer.shadowMap.enabled = performanceProfile.shadows;
     activeRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
     pipeline.render(studioWorld.scene, camera, globalElapsed);
     studioWorld.recordDestinationRender();
@@ -145,6 +148,7 @@ export async function mountDigitalScene(
     if (disposed) return;
     disposed = true;
     cameraTween?.kill();
+    cancelOptionalWarmup?.();
     signal.removeEventListener('abort', onAbort);
     window.removeEventListener('pointermove', onPointerMove);
     window.removeEventListener('pointerleave', onPointerLeave);
@@ -241,11 +245,12 @@ export async function mountDigitalScene(
     });
 
     // Warm remaining rooms quietly once entering the 360° destination studio.
-    studioWorld.scheduleWarmup();
-    void studioWorld.ensureRoomReady('marketing');
-    void studioWorld.ensureRoomReady('brand-films');
-    void studioWorld.ensureRoomReady('weddings-events');
-    void studioWorld.ensureRoomReady('about');
+    if (performanceProfile.eagerOptionalRooms) {
+      cancelOptionalWarmup = scheduleIdleWork(
+        () => studioWorld.scheduleWarmup(),
+        performanceProfile.backgroundWarmDelayMs,
+      );
+    }
 
     signal.addEventListener('abort', onAbort, { once: true });
     if (finePointer) {
@@ -260,9 +265,9 @@ export async function mountDigitalScene(
       hostElement: host,
       canvasClassName: 'digital-scene-canvas',
       dprCap: isNarrow => (
-        isNarrow
+        Math.min(performanceProfile.dprCap, isNarrow
           ? digitalSceneConfig.performance.mobileDpr
-          : digitalSceneConfig.performance.desktopDpr
+          : digitalSceneConfig.performance.desktopDpr)
       ),
       resize: resizeScene,
       update: updateScene,

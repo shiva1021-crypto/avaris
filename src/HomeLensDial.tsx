@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStudioWebGL } from './webgl/StudioWebGLProvider';
 import './homeLens/home-lens.css';
+import type { StudioRoomId } from './digitalScene/config';
 
 interface HomeLensSceneHandle {
   dispose(): void;
   reveal(): void;
   explore(path?: string): void;
+  activate(): void;
+  returnFromStudio(roomId: StudioRoomId): boolean;
 }
 
 export default function HomeLensDial({
@@ -15,6 +18,9 @@ export default function HomeLensDial({
   onTransitionStart,
   deferReveal = false,
   revealed = true,
+  active = true,
+  returnFromRoom,
+  onReturnComplete,
 }: {
   onReady(): void;
   onError(): void;
@@ -22,6 +28,9 @@ export default function HomeLensDial({
   onTransitionStart?(path: string): Promise<void> | void;
   deferReveal?: boolean;
   revealed?: boolean;
+  active?: boolean;
+  returnFromRoom?: StudioRoomId | null;
+  onReturnComplete?(): void;
 }) {
   const { ensureHost } = useStudioWebGL();
   const host = useRef<HTMLDivElement>(null);
@@ -31,6 +40,7 @@ export default function HomeLensDial({
   const onTransitionStartRef = useRef(onTransitionStart);
   const [transitioning, setTransitioning] = useState(false);
   const [transitionResourcesReady, setTransitionResourcesReady] = useState(false);
+  const handledReturnRoom = useRef<StudioRoomId | null>(null);
 
   revealedRef.current = revealed;
   onNavigateRef.current = onNavigate;
@@ -41,6 +51,19 @@ export default function HomeLensDial({
       sceneRef.current?.reveal();
     }
   }, [revealed]);
+
+  useEffect(() => {
+    if (!active) return;
+    sceneRef.current?.activate();
+    if (returnFromRoom && handledReturnRoom.current !== returnFromRoom) {
+      handledReturnRoom.current = returnFromRoom;
+      setTransitioning(true);
+      if (!sceneRef.current?.returnFromStudio(returnFromRoom)) {
+        setTransitioning(false);
+        onReturnComplete?.();
+      }
+    }
+  }, [active, onReturnComplete, returnFromRoom]);
 
   useEffect(() => {
     if (!host.current) return;
@@ -61,6 +84,10 @@ export default function HomeLensDial({
           onTransitionFailed: () => {
             setTransitioning(false);
           },
+          onReturnComplete: () => {
+            setTransitioning(false);
+            onReturnComplete?.();
+          },
         }),
       )
       .then(handle => {
@@ -68,6 +95,15 @@ export default function HomeLensDial({
         sceneRef.current = handle;
         if (revealedRef.current) {
           handle.reveal();
+        }
+        if (active) handle.activate();
+        if (active && returnFromRoom) {
+          handledReturnRoom.current = returnFromRoom;
+          setTransitioning(true);
+          if (!handle.returnFromStudio(returnFromRoom)) {
+            setTransitioning(false);
+            onReturnComplete?.();
+          }
         }
         onReady();
       })

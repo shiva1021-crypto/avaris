@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { getDevicePerformanceProfile } from '../performance/deviceProfile';
 import { perfMark, perfMeasure } from '../transitions/perfMarks';
 import type {
   StudioWebGLContextStats,
@@ -9,6 +10,7 @@ import type {
 } from './types';
 
 export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLController {
+  const performanceProfile = getDevicePerformanceProfile();
   const mobileMedia = matchMedia('(max-width: 767px), (pointer: coarse)');
   const motionMedia = matchMedia('(prefers-reduced-motion: reduce)');
   let reducedMotion = motionMedia.matches;
@@ -24,7 +26,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const renderer = new THREE.WebGLRenderer({
     canvas,
     alpha: false,
-    antialias: true,
+    antialias: performanceProfile.tier !== 'low',
     powerPreference: 'high-performance',
     preserveDrawingBuffer: false,
   });
@@ -66,6 +68,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
   const pendingGpuQueries: WebGLQuery[] = [];
   let activeGpuQuery: WebGLQuery | null = null;
   let lastGpuFrameMs: number | null = null;
+  let lastFrameIntervalMs = 0;
   let lastFrameDurationMs = 0;
 
   function pollCompletedGpuQueries() {
@@ -203,7 +206,8 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     animationFrame = 0;
     if (disposed || contextLost || reducedMotion || document.hidden || !activeSceneId) return;
 
-    const delta = Math.min(Math.max(0, (now - lastFrameTime) / 1000), 0.05);
+    lastFrameIntervalMs = Math.max(0, now - lastFrameTime);
+    const delta = Math.min(lastFrameIntervalMs / 1000, 0.05);
     lastFrameTime = now;
     elapsed += delta;
     frameIndex += 1;
@@ -267,6 +271,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
 
   function resetFrameClock() {
     lastFrameTime = performance.now();
+    lastFrameIntervalMs = 0;
   }
 
   function registerScene(scene: StudioWebGLSceneRegistration): () => void {
@@ -470,6 +475,7 @@ export function createStudioWebGLHost(parkElement: HTMLElement): StudioWebGLCont
     activateScene,
     beginHandover,
     resetFrameClock,
+    getLastFrameIntervalMs: () => lastFrameIntervalMs,
     getLastFrameDurationMs: () => lastFrameDurationMs,
     getLastGpuFrameMs: () => lastGpuFrameMs,
     getCssDimensions: () => ({ width: cssWidth, height: cssHeight, pixelRatio: lastPixelRatio }),

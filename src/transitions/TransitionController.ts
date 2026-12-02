@@ -41,6 +41,14 @@ export interface TransitionStartRequest {
   onFailed?: () => void;
 }
 
+export interface ReverseTransitionStartRequest {
+  previewId: PreviewId;
+  roomId: StudioRoomId;
+  portalCamera: THREE.PerspectiveCamera;
+  homeCamera: THREE.PerspectiveCamera;
+  onComplete?: () => void;
+}
+
 export interface ClaimedTransitionHandoff {
   pipeline: RenderPipeline;
   roomId: StudioRoomId;
@@ -93,6 +101,7 @@ export class TransitionController {
   private lastElapsedTime = 0;
   private approachFrameCount = 0;
   private recordedFirstCameraMove = false;
+  private recordedFirstVisibleCameraMove = false;
   private adaptiveTransitionScale = 1;
   private slowApproachFrames = 0;
   private fastApproachFrames = 0;
@@ -141,6 +150,9 @@ export class TransitionController {
   private handoffClaimed = false;
   private disposed = false;
   private activeSessionToken = 0;
+  private direction: 'forward' | 'reverse' = 'forward';
+  private reverseReachedStart = false;
+  private onReverseComplete: (() => void) | null = null;
 
   private readonly phase4Hooks = new Set<Phase4CompositeHook>();
   private replayCallback: (() => void) | null = null;
@@ -349,7 +361,7 @@ export class TransitionController {
         height: this.drawingBufferHeight,
       },
       destinationTexture: this.destinationTarget?.texture ?? null,
-      direction: 'forward',
+      direction: this.direction,
       phase: this.state,
       elapsedTime,
       lastFrameDurationMs: this.lastFrameDurationMs,
@@ -451,6 +463,7 @@ export class TransitionController {
   async startTransition(request: TransitionStartRequest): Promise<void> {
     if (this.disposed || this.isLockedForExplore()) return;
 
+    this.direction = 'forward';
     perfMark('mybi:prepare-start');
     this.studioWorld.setWarmupPaused(true);
     const sessionToken = ++this.activeSessionToken;
@@ -524,6 +537,7 @@ export class TransitionController {
       }
       this.approachFrameCount = 0;
       this.recordedFirstCameraMove = false;
+      this.recordedFirstVisibleCameraMove = false;
       this.slowApproachFrames = 0;
       this.fastApproachFrames = 0;
       this.webgl.resetFrameClock();
@@ -555,6 +569,49 @@ export class TransitionController {
     }
   }
 
+  startReverseTransition(request: ReverseTransitionStartRequest): boolean {
+    if (this.disposed || this.isActive()) return false;
+    if (this.webgl.reducedMotion) {
+      this.cancelToIdle();
+      request.onComplete?.();
+      return true;
+    }
+
+    this.direction = 'reverse';
+    this.reverseReachedStart = false;
+    this.onReverseComplete = request.onComplete ?? null;
+    this.lockedPreviewId = request.previewId;
+    this.lockedRoomId = request.roomId;
+    this.lockedPath = '/';
+    this.routeCommitted = true;
+    this.handoffClaimed = false;
+    this.progress = 1;
+    this.transitionElapsed = this.durationSeconds;
+    this.scrubProgress = null;
+    this.approachFrameCount = 0;
+    this.adaptiveTransitionScale = 1;
+    this.opticalRuntime.resetBudgetTracker();
+
+    this.syncDrawingBufferSize();
+    this.ensureDestinationTargetAndPipeline();
+    this.homeStartPose = captureCameraPose(request.homeCamera);
+    this.homeCameraFov = request.homeCamera.fov;
+    const aspect = this.cssWidth / Math.max(1, this.cssHeight);
+    this.portalStartPose = { ...captureCameraPose(request.portalCamera), aspect };
+    this.destinationTargetPose = buildDestinationPose(
+      request.roomId,
+      aspect,
+      this.cssWidth < 768 || this.mobile,
+    ).pose;
+    interpolateCameraPose(this.portalStartPose, this.destinationTargetPose, 1, this.transitionCamera);
+    this.currentTransitionPose = captureCameraPose(this.transitionCamera);
+    this.studioWorld.setWarmupPaused(true);
+    this.webgl.resetFrameClock();
+    this.state = 'APPROACH';
+    perfMark('mybi:return-transition-start');
+    return true;
+  }
+
   private commitRouteNow() {
     if (this.routeCommitted || !this.lockedPath) return;
     this.routeCommitted = true;
@@ -571,6 +628,42 @@ export class TransitionController {
   ): TransitionFrameOutput {
     this.lastElapsedTime = globalElapsed;
     this.lastFrameDurationMs = this.webgl.getLastFrameDurationMs();
+    const frameIntervalMs = this.webgl.getLastFrameIntervalMs();
+    const gpuFrameMs = this.webgl.getLastGpuFrameMs();
+    perfMark('mybi:transition-frame', {
+      phase: this.state,
+      frameIntervalMs: Number(frameIntervalMs.toFixed(2)),
+      cpuFrameMs: Number(this.lastFrameDurationMs.toFixed(2)),
+      ...(gpuFrameMs === null ? {} : { gpuFrameMs }),
+    });
+
+    if (this.direction === 'reverse' && this.reverseReachedStart) {
+      const complete = this.onReverseComplete;
+      this.onReverseComplete = null;
+      perfMark('mybi:return-transition-complete');
+      perfMeasure('mybi:return-transition-duration', 'mybi:return-transition-start', 'mybi:return-transition-complete');
+      this.cancelToIdle();
+      complete?.();
+      return {
+        phase: 'IDLE',
+        progress: 0,
+        u: 0,
+        lensAlignAlpha: 0,
+        irisOpenAlpha: 0,
+        cameraPushAlpha: 0,
+        stopZ: homeCamera.position.z,
+        detailZoom: 0,
+        projectionAlignment: 0,
+        colorBlend: 1,
+        portalRenderNeeded: true,
+        crossoverScreenRenderOnly: false,
+        transitionCamera: this.transitionCamera,
+        destinationTexture: null,
+        drawingBufferWidth: this.drawingBufferWidth,
+        drawingBufferHeight: this.drawingBufferHeight,
+        metrics: this.lastMetrics,
+      };
+    }
 
     if (this.state === 'PREPARING') {
       return {
@@ -642,8 +735,17 @@ export class TransitionController {
       this.progress = this.scrubProgress;
       this.transitionElapsed = this.scrubProgress * this.durationSeconds;
     } else if (!this.paused) {
-      this.transitionElapsed += delta * this.playbackSpeed;
-      this.progress = Math.min(0.96, this.transitionElapsed / this.durationSeconds);
+      // The shared RAF caps idle-scene simulation at 50 ms. Transition progress must
+      // follow foreground wall time or slow frames stretch the authored flight.
+      const transitionDelta = Math.min(0.12, Math.max(delta, frameIntervalMs / 1000));
+      if (this.direction === 'reverse') {
+        this.transitionElapsed = Math.max(0, this.transitionElapsed - transitionDelta * this.playbackSpeed);
+        this.progress = this.transitionElapsed / this.durationSeconds;
+        if (this.progress <= 0) this.reverseReachedStart = true;
+      } else {
+        this.transitionElapsed += transitionDelta * this.playbackSpeed;
+        this.progress = Math.min(0.96, this.transitionElapsed / this.durationSeconds);
+      }
     }
 
     const u = this.progress;
@@ -651,9 +753,13 @@ export class TransitionController {
     const lensAlignAlpha = smoothstep(0, 0.24, u);
     const irisOpenAlpha = smoothstep(0, 0.22, u);
     const baseCameraPush = smoothstep(0, 0.88, u);
-    const cameraPushAlpha = steven.enabled
+    const acceleratedCameraPush = steven.enabled
       ? Math.pow(baseCameraPush, 1 + steven.cameraAcceleration * 0.4)
       : easeInOutCubic(baseCameraPush);
+    // Keep the approved acceleration curve after the opening beat, but give the
+    // first rendered frames a small, continuous forward toe that reads immediately.
+    const earlyVisibleToe = u * 0.14 * (1 - smoothstep(0.1, 0.32, u));
+    const cameraPushAlpha = Math.max(acceleratedCameraPush, earlyVisibleToe);
     const camSyncAlpha = steven.enabled
       ? smoothstep(0, 0.86, u)
       : smoothstep(0.0, 0.72, u);
@@ -701,11 +807,20 @@ export class TransitionController {
       this.lastCameraVelocity = 0;
     }
 
-    if (!this.recordedFirstCameraMove && cameraPushAlpha > 0.001) {
+    if (!this.recordedFirstCameraMove && Math.abs(homeCamera.position.z - startPose.position[2]) > 0.00001) {
       this.recordedFirstCameraMove = true;
       perfMark('mybi:first-camera-move');
       perfMeasure('mybi:click-to-first-move', 'mybi:explore-click', 'mybi:first-camera-move');
       perfMeasure('mybi:approach-to-first-move', 'mybi:approach-start', 'mybi:first-camera-move');
+    }
+    if (!this.recordedFirstVisibleCameraMove && cameraPushAlpha >= 0.0025) {
+      this.recordedFirstVisibleCameraMove = true;
+      perfMark('mybi:first-visible-camera-move', { cameraPushAlpha, progress: u });
+      perfMeasure(
+        'mybi:click-to-first-visible-move',
+        'mybi:explore-click',
+        'mybi:first-visible-camera-move',
+      );
       this.onCameraMovementStart?.();
       this.onCameraMovementStart = null;
     }
@@ -767,6 +882,7 @@ export class TransitionController {
 
     // Require true optical viewport coverage before handover — never force a progress-only cut.
     if (
+      this.direction === 'forward' &&
       !this.paused &&
       this.scrubProgress === null &&
       u >= Math.max(0.78, steven.enabled ? steven.decayProgress : 0.78) &&
@@ -856,7 +972,11 @@ export class TransitionController {
       this.progress = this.scrubProgress;
       this.transitionElapsed = this.scrubProgress * this.durationSeconds;
     } else if (!this.paused) {
-      this.transitionElapsed += delta * this.playbackSpeed;
+      const transitionDelta = Math.min(
+        0.12,
+        Math.max(delta, this.webgl.getLastFrameIntervalMs() / 1000),
+      );
+      this.transitionElapsed += transitionDelta * this.playbackSpeed;
       this.progress = Math.min(1, this.transitionElapsed / this.durationSeconds);
     }
     if (this.progress >= 1 && !this.paused && this.scrubProgress === null) {
@@ -941,6 +1061,9 @@ export class TransitionController {
     this.routeCommitted = false;
     this.onCommitRoute = null;
     this.onCameraMovementStart = null;
+    this.direction = 'forward';
+    this.reverseReachedStart = false;
+    this.onReverseComplete = null;
     this.releaseTransientTargets();
     this.disposeOwnedPipelineIfUnclaimed();
   }
@@ -982,6 +1105,7 @@ export class TransitionController {
       globeUuid: worldDiag.globeUuid,
       canvasElement: this.webgl.canvas,
       rendererCreationCount: stats.rendererCreations,
+      lastFrameIntervalMs: this.webgl.getLastFrameIntervalMs(),
       lastFrameDurationMs: this.lastFrameDurationMs,
       gpuFrameMs: this.webgl.getLastGpuFrameMs(),
       adaptiveScale: this.adaptiveTransitionScale,

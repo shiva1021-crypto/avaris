@@ -4,6 +4,7 @@ import { digitalSceneConfig, type StudioRoomId } from '../digitalScene/config';
 import { applyPortalPreviewCamera } from '../studioWorld/StudioWorldCamera';
 import type { StudioWorld } from '../studioWorld/types';
 import type { StudioWebGLController } from '../webgl/types';
+import { getDevicePerformanceProfile } from '../performance/deviceProfile';
 import type { PreviewId } from './assets';
 
 export const PREVIEW_TO_ROOM: Record<PreviewId, StudioRoomId> = {
@@ -36,7 +37,8 @@ export async function createLiveStudioPortal(
   signal: AbortSignal,
 ): Promise<LiveStudioPortal> {
   const renderer = webgl.renderer;
-  const size = mobile ? 384 : 512;
+  const performanceProfile = getDevicePerformanceProfile();
+  const size = Math.min(performanceProfile.portalSize, mobile ? 384 : 512);
   const portalTarget = new THREE.WebGLRenderTarget(size, size, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -71,7 +73,6 @@ export async function createLiveStudioPortal(
   let pointerX = 0;
   let pointerY = 0;
 
-  studioWorld.scheduleWarmup();
   await studioWorld.ensureRoomReady('marketing');
 
   if (disposed || signal.aborted) {
